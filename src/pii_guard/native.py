@@ -1,0 +1,290 @@
+"""브라우저 확장 프로그램과 이야기하는 네이티브 연결(native messaging host).
+
+    pii-guard native            ← Chrome·Edge가 실행한다 (표준 입출력, 4바이트 길이 + JSON)
+    pii-guard native-install    ← 이 PC 사용자 계정에 연결을 등록한다 (--uninstall 로 해제)
+
+확장 프로그램이 claude.ai에 붙여넣거나 보내거나 올리려는 글·파일을 여기로 넘기면, 이 PC의
+탐지 규칙·명부·매핑표로 가명 처리해 돌려준다. 같은 값은 Claude Code 훅과 같은 토큰이 된다.
+
+요청: {"id": 1, "op": "ping" | "check" | "mask_text" | "restore_text" | "mask_file", ...}
+응답: 응답 JSON(ASCII)을 base64로 만든 뒤 조각으로 나눠 보낸다. 브라우저는 네이티브 연결이
+      보내는 메시지 하나를 1MB로 제한하기 때문이다. {"id": 1, "seq": 0, "last": true, "piece": "..."}
+
+오류 메시지에는 원래 값을 넣지 않는다. 기록(로그)도 남기지 않는다.
+"""
+
+from __future__ import annotations
+
+import base64
+from collections import Counter
+from importlib.metadata import version
+import json
+import os
+import re
+import struct
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+HOST_NAME = "pii_guard.native"
+# extension/manifest.json 의 key 로 정해지는 확장 프로그램 ID (압축 풀린 상태로 설치해도 같다)
+DEFAULT_EXTENSION_ID = "monogofkccggcmdcldncplihpcenmiim"
+PIECE = 700_000  # 1MB 제한 안쪽
+MAX_FILE_BYTES = 5 * 1024 * 1024
+_SAFE_NAME = re.compile(r"[^\w.\- \[\]()가-힣]")
+# 확장 프로그램이 스스로 막은 일의 사유 (코드 → 동작, 사유)
+NOTE_REASONS = {
+    "file-unscannable": ("파일 올리기", "그림·압축·구형 오피스 파일"),
+    "file-too-large": ("파일 올리기", "5MB 초과 파일"),
+    "raw-upload": ("나가는 요청", "가명 처리 안 된 파일 업로드"),
+    "unreadable-request": ("나가는 요청", "검사할 수 없는 요청"),
+    "check-failed": ("나가는 요청", "재검사 실패"),
+}
+
+
+# ── 메시지 입출력 ─────────────────────────────────────────────────────
+def read_message(stream) -> dict | None:
+    header = stream.read(4)
+    if len(header) < 4:
+        return None
+    (size,) = struct.unpack("<I", header)
+    body = stream.read(size)
+    if len(body) < size:
+        return None
+    return json.loads(body.decode("utf-8"))
+
+
+def write_message(stream, message: dict) -> None:
+    body = json.dumps(message, ensure_ascii=True).encode("ascii")
+    stream.write(struct.pack("<I", len(body)))
+    stream.write(body)
+    stream.flush()
+
+
+def send_response(stream, request_id: Any, response: dict) -> None:
+    blob = base64.b64encode(json.dumps(response, ensure_ascii=True).encode("ascii")).decode("ascii")
+    pieces = [blob[i : i + PIECE] for i in range(0, len(blob), PIECE)] or [""]
+    for seq, piece in enumerate(pieces):
+        write_message(stream, {"id": request_id, "seq": seq, "last": seq == len(pieces) - 1, "piece": piece})
+
+
+# ── 처리 ──────────────────────────────────────────────────────────────
+class Host:
+    def __init__(self, guard=None):
+        managed = guard is None
+        if managed:
+            from pii_guard.hooks import Guard
+
+            guard = Guard()
+        self.guard = guard
+        self._managed = managed
+        self._signature = None
+        self._status = {"roster": "none", "count": 0}
+
+    def refresh(self):
+        """사용 중인 브라우저를 닫지 않아도 명부와 설정 변경을 다음 요청에 반영한다."""
+        if not self._managed:
+            return
+        from pii_guard.cli import load_config, load_roster
+        from pii_guard.detector import build_analyzer
+        from pii_guard.hooks import Guard
+
+        config = load_config()
+
+        def stamp(name):
+            try:
+                stat = Path(name).stat()
+                return stat.st_size, stat.st_mtime_ns
+            except OSError:
+                return None
+
+        signature = (json.dumps(config, sort_keys=True), tuple(map(stamp, config["rosters"])))
+        if signature == self._signature and self._status["roster"] in ("ok", "none"):
+            return
+        status = {}
+        roster = load_roster(config, status=status)
+        guard = Guard(config=config)
+        if status["roster"] != "missing":
+            guard = Guard(build_analyzer(roster, model=config["model"], use_ner=config["use_ner"]), config)
+        self.guard, self._signature, self._status = guard, signature, status
+
+    def handle(self, request: dict) -> dict:
+        from pii_guard import audit
+
+        try:
+            if request.get("op") in {"ping", "mask_file", "mask_text", "check"}:
+                try:
+                    self.refresh()
+                except Exception:
+                    return {"ok": False, "error": "명부 또는 설정을 읽지 못했습니다. 점검을 실행하세요."}
+                if self._status["roster"] == "missing" and request.get("op") != "ping":
+                    return {"ok": False, "error": "등록된 명부를 읽지 못해 중단했습니다."}
+            return self._handle(request)
+        finally:
+            audit.write("웹", self.guard.notes)
+            self.guard.notes.clear()
+
+    def _handle(self, request: dict) -> dict:
+        op = request.get("op")
+        note = self.guard.note
+        try:
+            if op == "ping":
+                return {"ok": True, "version": version("pii-guard"), **self._status}
+            if op == "check":
+                found = self.guard.find(str(request.get("text") or ""))
+                if found:
+                    note("나가는 요청", "차단", counts=found, reason="개인정보가 남은 요청")
+                return {"ok": True, "total": sum(found.values()), "counts": dict(found)}
+            if op == "mask_text":
+                masked, found = self.guard.tokenize(str(request.get("text") or ""))
+                if found:
+                    note("보내기·붙여넣기", "가명 처리", counts=found)
+                return {"ok": True, "text": masked, "total": sum(found.values()), "counts": dict(found)}
+            if op == "restore_text":
+                from pii_guard.masking import RestoreStats, restore_text
+                from pii_guard.tokens import TokenMap
+
+                stats = RestoreStats()
+                text = restore_text(str(request.get("text") or ""), TokenMap.load(), stats)
+                if stats.restored:
+                    note("복사·실명 보기", "실명 복원", counts={"토큰": stats.restored})
+                return {"ok": True, "text": text, "restored": stats.restored, "unknown": len(stats.unknown)}
+            if op == "mask_file":
+                out = self.mask_file(str(request.get("name") or "file"), str(request.get("data") or ""))
+                note("파일 올리기", "가명 사본", target=out["name"])
+                return out
+            if op == "note":  # 확장 프로그램이 스스로 막은 일. 정해 둔 사유만 받는다(페이지 글은 받지 않음)
+                reason = NOTE_REASONS.get(str(request.get("code") or ""))
+                if reason:
+                    note(reason[0], "차단", reason=reason[1])
+                return {"ok": bool(reason)}
+            return {"ok": False, "error": "알 수 없는 요청입니다."}
+        except Exception as exc:  # noqa: BLE001 - 실패하면 확장 프로그램이 막는다(fail-closed)
+            from pii_guard.hooks import Blocked
+
+            if isinstance(exc, Blocked):
+                note("파일 올리기" if op == "mask_file" else "요청", "차단", reason=str(exc))
+                return {"ok": False, "error": str(exc)}
+            note("요청", "오류로 차단", reason=type(exc).__name__)
+            return {"ok": False, "error": f"pii-guard 처리 중 오류가 나서 막았습니다({type(exc).__name__})."}
+
+    def mask_file(self, name: str, data: str) -> dict:
+        """브라우저가 넘긴 파일을 가명 사본으로 바꿔 돌려준다. 원본은 처리 후 지운다."""
+        from pii_guard.hooks import Blocked, plan_read
+
+        raw = base64.b64decode(data, validate=True)
+        if len(raw) > MAX_FILE_BYTES:
+            raise Blocked("파일이 너무 커서(5MB 초과) 가명 처리를 하지 못해 막았습니다. 필요한 부분만 나눠 주십시오.")
+        suffix = Path(name).suffix.lower()
+        stem = self.guard.tokenize(Path(name).stem or "file")[0]  # 파일 이름 속 개인정보도 토큰으로
+        stem = _SAFE_NAME.sub("_", stem)[:120] or "file"
+        with tempfile.TemporaryDirectory(prefix="pii-guard-upload-") as folder:
+            src = Path(folder) / f"upload{suffix}"
+            src.write_bytes(raw)
+            view = plan_read(self.guard, src, force=True, stem=stem)
+            if view is None:  # 빈 파일 등
+                raise Blocked("파일을 읽지 못해 막았습니다.")
+            from pii_guard.files import read_text
+            from pii_guard.tokens import TOKEN_RE, canonical
+
+            masked = view.read_bytes()
+            preview, _ = read_text(view)
+            if not preview.strip():
+                raise Blocked("읽을 수 있는 글이 없어 첨부하지 않았습니다. 스캔 문서는 먼저 OCR로 확인하세요.")
+            counts = Counter(canonical(m)[1:].split("_", 1)[0] for m in TOKEN_RE.finditer(preview))
+            out_name = view.name
+            view.unlink(missing_ok=True)  # 올릴 때마다 임시 원본 경로가 달라 다시 쓸 일이 없다
+            try:
+                view.parent.rmdir()
+            except OSError:
+                pass
+        return {
+            "ok": True,
+            "name": out_name,
+            "preview": preview[:8000],
+            "truncated": len(preview) > 8000,
+            "counts": dict(counts),
+            "data": base64.b64encode(masked).decode("ascii"),
+            "mime": "text/markdown" if out_name.endswith(".md") else "text/plain",
+        }
+
+
+def run(stdin=None, stdout=None) -> int:
+    stdin = stdin or sys.stdin.buffer
+    stdout = stdout or sys.stdout.buffer
+    host = None
+    while True:
+        try:
+            request = read_message(stdin)
+        except (ValueError, OSError):
+            return 1
+        if request is None:
+            return 0
+        if host is None:
+            host = Host()
+        send_response(stdout, request.get("id"), host.handle(request))
+
+
+# ── 등록 ──────────────────────────────────────────────────────────────
+_REG_PATHS = (
+    r"Software\Google\Chrome\NativeMessagingHosts",
+    r"Software\Microsoft\Edge\NativeMessagingHosts",
+)
+
+
+def install_dir() -> Path:
+    from pii_guard.tokens import home_dir
+
+    return home_dir().parent / "pii-guard-native"
+
+
+def launcher_command() -> str:
+    """브라우저가 실행할 명령. 묶음(pii-guard.exe)이면 그 파일, 개발 환경이면 지금 Python."""
+    if getattr(sys, "frozen", False):
+        return f'"{Path(sys.executable).resolve()}" native %*'
+    return f'"{Path(sys.executable).resolve()}" -m pii_guard.cli native %*'
+
+
+def install(extension_ids: list[str], *, uninstall: bool = False) -> Path:
+    import winreg
+
+    folder = install_dir()
+    manifest = folder / f"{HOST_NAME}.json"
+    for sub in _REG_PATHS:
+        key = f"{sub}\\{HOST_NAME}"
+        if uninstall:
+            try:
+                winreg.DeleteKey(winreg.HKEY_CURRENT_USER, key)
+            except FileNotFoundError:
+                pass
+            continue
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, key) as handle:
+            winreg.SetValueEx(handle, "", 0, winreg.REG_SZ, str(manifest))
+    if uninstall:
+        for item in (manifest, folder / "pii-guard-native.bat"):
+            item.unlink(missing_ok=True)
+        return manifest
+    folder.mkdir(parents=True, exist_ok=True)
+    bat = folder / "pii-guard-native.bat"
+    env = ""
+    for name in ("PII_GUARD_HOME", "PII_GUARD_VIEW", "PII_GUARD_KORDOC"):
+        if os.environ.get(name):
+            env += f'set "{name}={os.environ[name]}"\n'
+    # cmd는 배치 파일을 Windows 기본 코드 페이지로 읽는다(한글 경로 대비)
+    bat.write_text(f"@echo off\n{env}{launcher_command()}\n", encoding="mbcs")  # 줄바꿈은 \r\n으로 써진다
+    manifest.write_text(
+        json.dumps(
+            {
+                "name": HOST_NAME,
+                "description": "pii-guard",
+                "path": str(bat),
+                "type": "stdio",
+                "allowed_origins": [f"chrome-extension://{i}/" for i in extension_ids],
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    return manifest

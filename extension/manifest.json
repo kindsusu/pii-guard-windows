@@ -1,0 +1,52 @@
+{
+  "manifest_version": 3,
+  "name": "PII Guard (시제품)",
+  "version": "1.2.0",
+  "description": "claude.ai·ChatGPT·Gemini에 보내는 글과 파일의 개인정보를 이 PC에서 가명으로 바꿉니다.",
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAnBdVxV3kqg7WJvUzoQ+64bLiO7UV1hF7036tHc9NcvsnnP7widp7oTZ1lW+IoAiNDKxkDVxUOOp0muQQ5sChxwHJbrdGdwl6pBd8WjtNNT0vK+41g6DoLED8xbBKLn8P8lCB8f0LJ0vAK8X55BfT/6fV7T5GHHCHEBrywnDa2ZQ7bFNfayPUSsIW3xbmE2Ts7wlnMfjly2NMn0Yf7R/eWK/I22/t9WoLnrHz9DDAShgoJLL3nxmrof21ms5lnoXIipkhNTfmSZWb8bjwUKRTgz6NpboF6ZXJHbEySg1ciAyDZI/2xjcpwt//b9rpaURaRPJE9D+CJ2kT41L6UkzRcwIDAQAB",
+  "permissions": [
+    "nativeMessaging"
+  ],
+  "host_permissions": [
+    "https://claude.ai/*",
+    "https://chatgpt.com/*",
+    "https://gemini.google.com/*",
+    "http://127.0.0.1:8765/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://claude.ai/*",
+        "https://chatgpt.com/*",
+        "https://gemini.google.com/*",
+        "http://127.0.0.1:8765/*"
+      ],
+      "js": [
+        "page.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://claude.ai/*",
+        "https://chatgpt.com/*",
+        "https://gemini.google.com/*",
+        "http://127.0.0.1:8765/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_start"
+    }
+  ]
+}

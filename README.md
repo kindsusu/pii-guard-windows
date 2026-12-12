@@ -1,0 +1,62 @@
+# PII Guard for Windows
+
+한국어 문서와 메시지에서 개인정보를 찾아 이 PC에서 가명으로 바꾸고, AI가 작성한 답변의 토큰을 원래 값으로 복원합니다. Windows 64비트용 오픈소스 도구입니다.
+
+[Windows 테스트](https://github.com/kindsusu/pii-guard-windows/actions/workflows/windows.yml) · [탐지 항목](docs/pii-rules.md) · [MIT 라이선스](LICENSE)
+
+## 먼저 확인할 사항
+
+- 개인정보를 전부 찾는다는 보장은 없습니다. AI에 전달하는 가명본을 직접 확인하세요. 이름 사전에 없는 이름, 줄임말, 그림과 도형 안의 글자는 놓칠 수 있습니다.
+- PC마다 다른 매핑표를 씁니다. `[이름_ABCDEFGHIJKL_0001]`처럼 식별자가 붙은 토큰은 만든 매핑표에서만 복원됩니다. 같은 PC에서도 원래 Windows 계정과 매핑표가 필요합니다.
+- 기존 v1.1 매핑표는 처음 저장할 때 새 형식으로 바뀝니다. 업그레이드 전 프로그램을 닫고 사용자 폴더의 매핑표를 별도 보관하세요. 구버전을 동시에 사용하지 마세요.
+- 출처를 확인할 수 없는 구형 토큰은 기본적으로 복원하지 않습니다. 같은 매핑표에서 만든 것이 확실할 때만 `restore --allow-legacy`를 사용하세요. `text --restore`와 `clip --restore`에서도 이 옵션을 쓸 수 있습니다.
+
+## 소스에서 실행
+
+Windows에서 Python 3.12, uv, Node.js 22를 준비합니다. 작업 폴더 이름은 데이터 폴더와 다른 `pii-guard-windows`를 권장합니다.
+
+```powershell
+git clone https://github.com/kindsusu/pii-guard-windows.git
+cd pii-guard-windows
+uv venv --python 3.12 --seed
+uv pip install -e ".[dev,bundle]"
+npm ci --prefix tools/kordoc --omit=optional --no-audit --no-fund
+.venv\Scripts\python.exe -m pytest -ra
+.venv\Scripts\python.exe tools\build_bundle.py
+```
+
+`dist\pii-guard`에 실행 파일과 문서 변환 도구, 확장 프로그램이 생성됩니다. `설치.cmd`는 관리자 권한으로 이 PC 전체에 프로그램을 복사하고 Claude Code 관리형 설정과 Chrome·Edge 연결을 등록합니다. `점검.cmd`는 합성 입력으로 동작을 확인합니다. `제거.cmd`는 등록과 설치 파일을 제거합니다. 사용자 매핑표와 기록은 남깁니다.
+
+## 문서와 클립보드
+
+아래 명령은 가상환경의 실행 파일을 사용합니다. 배포판은 설치된 `pii-guard.exe`로 같은 명령을 실행할 수 있습니다.
+
+```powershell
+$guard = ".venv\Scripts\pii-guard.exe"
+& $guard config --add-roster ".\명부.xlsx"
+& $guard mask ".\문서.xlsx"
+& $guard restore ".\문서.masked.xlsx"
+& $guard restore ".\답변.md" --hwpx
+& $guard clip
+& $guard clip --restore
+& $guard log --summary
+& $guard doctor
+```
+
+- XLSX·CSV·TSV·텍스트는 원본 옆에 가명본과 보고서가 생깁니다. 결과 폴더는 `--out`으로 지정합니다. 엑셀의 일부 도형, 서식, 링크, 시트 이름과 작성자 속성은 원래대로 복원되지 않습니다. 원본을 보관하세요.
+- HWP·HWPX·DOCX·PDF·PPTX·ODT는 로컬 kordoc으로 본문과 표를 읽어 Markdown으로 만듭니다. 원본 레이아웃은 유지하지 않습니다.
+- 명부는 이름과 사번이 있는 XLSX·CSV·TSV·TXT 파일을 등록합니다. 파일이 바뀌면 다음 검사에서 다시 읽습니다. 일시적으로 읽을 수 없으면 직전 암호화 캐시를 사용합니다. 등록된 명부와 캐시가 모두 없으면 해당 검사를 중단합니다.
+- 매핑표는 `%USERPROFILE%\pii-guard\tokenmap.bin`에 Windows DPAPI로 암호화해 저장합니다. 처리 이력은 같은 폴더 아래 `activity`에 둡니다. `PII_GUARD_AUDIT=0`으로 기록을 끌 수 있습니다.
+
+## 브라우저와 명령줄 AI
+
+Chrome 또는 Edge 확장 관리 화면에서 개발자 모드로 설치 폴더의 `extension`을 불러옵니다. 소스에서 쓸 때는 `native-install`로 사용자 연결을 등록한 뒤 저장소의 `extension` 폴더를 불러옵니다. 확장과 PC 프로그램을 함께 업데이트하세요.
+
+- claude.ai·ChatGPT·Gemini에서 가명 처리한 입력과 첨부 파일을 전송하기 전에 확인합니다. 일반 복사는 가명 상태를 유지합니다. 실명은 선택한 글에 대해 **실명 보기** 또는 **실명 복사**를 눌러야 표시됩니다.
+- 브라우저에 사진·압축 파일·구형 Office 파일·5MB 초과 파일을 직접 첨부하지 않습니다. 표시된 연결 상태와 명부 상태를 확인하세요. 사이트 구조가 바뀌면 보호 기능이 적용되지 않을 수 있습니다. 데스크톱 앱의 채팅 입력은 적용 대상이 아닙니다.
+- Claude Code용 설정은 `hook --print-settings`로 확인할 수 있습니다. Codex CLI와 Antigravity CLI는 각각 `hook --agent codex --install`, `hook --agent agy --install`로 등록하며 `--uninstall`로 해제합니다. Codex에서는 `/hooks` 승인도 필요합니다.
+- 도구별로 훅이 볼 수 있는 입력이 다릅니다. 첨부나 일부 명령 결과, 시간 초과 상황을 모두 보호하지 못합니다. 실제 계정에서 사용하기 전에 가짜 입력으로 확인하세요.
+
+## 기여
+
+문제를 신고할 때는 Windows 및 프로그램 버전과 **합성 데이터로 만든 재현 절차**만 남겨 주세요. 실명, 원본문서, 명부, 매핑표, 실제 화면 캡처를 이슈나 커밋에 넣지 마세요.

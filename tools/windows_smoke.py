@@ -1,0 +1,81 @@
+"""Exercise only a fresh disposable GitHub-hosted Windows runner with synthetic data."""
+
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+if (sys.platform != "win32" or os.getenv("GITHUB_ACTIONS") != "true"
+        or os.getenv("RUNNER_ENVIRONMENT") != "github-hosted"):
+    sys.exit("This test modifies the registry and clipboard. Use a disposable hosted Windows runner.")
+
+import winreg
+
+from pii_guard import clipboard, setup
+
+bundle = Path("dist/pii-guard/pii-guard.exe").resolve()
+installed = setup.target_dir() / bundle.name
+managed = setup.managed_settings_path()
+assert not installed.parent.exists() and not managed.exists()
+assert not (Path(os.environ["ProgramData"]) / "pii-guard").exists()
+
+
+def check_registration(expected):
+    for key in setup._NATIVE_KEYS:
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key + "\\" + setup.HOST_NAME) as handle:
+                manifest = winreg.QueryValueEx(handle, "")[0]
+        except FileNotFoundError:
+            assert not expected
+        else:
+            assert expected and Path(manifest).is_file()
+
+
+def run(*args):
+    print("Testing", args[0], flush=True)
+    subprocess.run([installed, *args], check=True, timeout=180)
+
+
+check_registration(False)
+with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as temp:
+    root = Path(temp) / "한글 경로"
+    root.mkdir()
+    home = root / "사용자"
+    os.environ["PII_GUARD_HOME"] = str(home)
+    os.environ["PATH"] = os.path.expandvars(r"%SystemRoot%\System32;%SystemRoot%")
+    subprocess.run([bundle, "setup"], check=True, timeout=180)
+    try:
+        assert managed.is_file()
+        check_registration(True)
+        run("doctor")
+        assert not (home / "tokenmap.bin").exists()
+        phone = "010-1234-5678"
+        text = f"반납 안내 연락처 {phone}"
+        src = root / "시험 문서.md"
+        original = (text + "\r\n").encode("utf-8-sig")
+        src.write_bytes(original)
+        run("mask", src)
+        masked = root / "시험 문서.masked.md"
+        output = masked.read_text(encoding="utf-8-sig")
+        assert phone not in output and "[전화_" in output
+        assert phone not in masked.with_suffix(".report.md").read_text(encoding="utf-8")
+        token_map = home / "tokenmap.bin"
+        assert phone.encode() not in token_map.read_bytes()
+        run("restore", masked, "--hwpx")
+        assert src.read_bytes() == (root / "시험 문서.restored.md").read_bytes() == original
+        run("mask", root / "시험 문서.restored.hwpx")
+        converted = (root / "시험 문서.restored.hwpx.masked.md").read_text(encoding="utf-8")
+        assert phone not in converted and "[전화_" in converted
+        clipboard.set_text(text)
+        run("clip")
+        masked_clip = clipboard.get_text()
+        assert phone not in masked_clip and "[전화_" in masked_clip
+        run("clip", "--restore")
+        assert clipboard.get_text() == text
+    finally:
+        run("setup", "--uninstall")
+        check_registration(False)
+        assert not managed.exists()
+    assert token_map.is_file()
+    print("Verified installation, doctor, file and clipboard round trips, HWPX and unregistration.")

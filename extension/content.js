@@ -1,0 +1,623 @@
+// 입력과 첨부를 PC의 pii-guard로 검사한다. 가명 처리 결과는 전송 전에 사용자가 확인한다.
+// 실명 복원은 별도 버튼으로만 실행하며 복원한 값은 페이지에 쓰지 않는다.
+(() => {
+  const PREFIX = "(?:이름|사번|주민번호|외국인번호|전화|이메일|계좌|카드|차량번호|차대번호|면허번호|여권번호|사업자번호|주소|법인명|생년월일|건강보험번호|IP주소|기기번호|학번|민감정보|정보)";
+  const TOKEN = new RegExp(String.raw`(?:\[\s*${PREFIX}\s*_\s*[A-Z]{12}\s*_\s*\d{4,}\s*\]|(?<![\[\p{L}\p{N}_])${PREFIX}\s*_\s*[A-Z]{12}\s*_\s*\d{4,}(?![\d\]]))`, "u");
+  const LEGACY_TOKEN = new RegExp(String.raw`(?:\[\s*${PREFIX}\s*_\s*\d{4,}\s*\]|(?<![\[\p{L}\p{N}_])${PREFIX}\s*_\s*\d{4,}(?![\d\]]))`, "u");
+  const PREVIEW_LIMIT = 4000;
+  const UNSCANNABLE = /\.(xls|xlsm|doc|ppt|png|jpe?g|gif|bmp|webp|tiff?|heic|zip|7z|egg|alz)$/i;
+  const MAX_BYTES = 5 * 1024 * 1024;
+  const SEND_BUTTON = /send|보내기|전송|제출/i;
+  // 사이트별 입력창 (앞에 있는 것부터 찾는다). ChatGPT는 숨은 textarea가 함께 있어 편집기를 먼저 고른다
+  const COMPOSERS = [
+    "#prompt-textarea[contenteditable]", // ChatGPT (ProseMirror)
+    "rich-textarea .ql-editor[contenteditable]", // Gemini (Quill)
+    'div[contenteditable="true"]', // claude.ai (ProseMirror) 등
+    "textarea:not([hidden]):not([aria-hidden=true])",
+  ];
+  let replaying = false; // 우리가 다시 일으킨 이벤트는 그냥 통과
+  let pending = null;
+  const ours = new WeakSet(); // 확인을 마친 가명 파일
+
+  // ── pii-guard 호출 ──
+  function call(payload) {
+    return new Promise((resolve) => {
+      try {
+        chrome.runtime.sendMessage({ type: "pii-guard", payload }, (res) => {
+          if (chrome.runtime.lastError || !res) resolve({ ok: false, connection: false, error: "pii-guard 확장 프로그램이 응답하지 않아 막았습니다. 페이지를 새로 고치십시오." });
+          else resolve(res);
+        });
+      } catch {
+        resolve({ ok: false, connection: false, error: "pii-guard 확장 프로그램이 응답하지 않아 막았습니다. 페이지를 새로 고치십시오." });
+      }
+    });
+  }
+
+  // ── 알림과 검토 ──
+  let ui = null;
+  let closeReview = null;
+  function panel() {
+    if (ui) return ui;
+    const hostEl = document.createElement("pii-guard-ui");
+    const root = hostEl.attachShadow({ mode: "closed" });
+    root.innerHTML = `
+      <style>
+        .bar{position:fixed;right:16px;bottom:16px;z-index:2147483647;font:13px/1.5 "Malgun Gothic",sans-serif;
+             display:flex;flex-direction:column;gap:8px;align-items:flex-end;max-width:min(440px,calc(100vw - 32px))}
+        .note{background:#1f2937;color:#fff;padding:10px 12px;border-radius:8px;box-shadow:0 4px 16px #0003;white-space:pre-wrap}
+        .note.warn{background:#9f1239}.note.ok{background:#065f46}
+        .tool{display:flex;flex-wrap:wrap;gap:6px;align-items:center;background:#fff;border:1px solid #d1d5db;border-radius:12px;padding:6px 10px;color:#374151}
+        .dot{width:8px;height:8px;border-radius:50%;background:#9ca3af}.dot.on{background:#047857}.dot.off{background:#be123c}.dot.warn{background:#a16207}
+        button{font:inherit;border:1px solid transparent;background:#eef2ff;color:#3730a3;border-radius:6px;padding:4px 10px;cursor:pointer}
+        button:focus-visible{outline:2px solid #4f46e5;outline-offset:2px}
+        dialog{font:14px/1.5 "Malgun Gothic",sans-serif;color:#111827;background:#fff;border:1px solid #d1d5db;
+               border-radius:12px;padding:20px;width:min(620px,calc(100vw - 48px));max-height:85vh;box-sizing:border-box}
+        dialog::backdrop{background:#111827aa}
+        h2{font-size:18px;margin:0 0 6px}
+        p{margin:6px 0}
+        .previews{max-height:48vh;overflow:auto;overflow-wrap:anywhere}
+        .preview{margin:8px 0 12px;padding:10px;background:#f3f4f6;border:1px solid #e5e7eb;border-radius:6px;white-space:pre-wrap}
+        .preview.real{user-select:none}
+        .actions{display:flex;justify-content:flex-end;gap:8px;margin-top:16px}
+        .approve{background:#4338ca;color:white}
+      </style>
+      <div class="bar">
+        <div class="notes" aria-live="polite"></div>
+        <div class="tool"><span class="dot" aria-hidden="true"></span><span class="state" role="status">pii-guard 연결 확인 중</span><button type="button" class="refresh">새로고침</button><button type="button" class="view">실명 보기</button><button type="button" class="copy">실명 복사</button></div>
+      </div>
+      <dialog aria-labelledby="review-title" aria-describedby="review-info">
+        <h2 id="review-title"></h2>
+        <p id="review-info"></p>
+        <div class="previews"></div>
+        <div class="actions"><button type="button" class="cancel" autofocus>취소</button><button type="button" class="approve"></button></div>
+      </dialog>`;
+    (document.body || document.documentElement).appendChild(hostEl);
+    ui = {
+      notes: root.querySelector(".notes"),
+      dot: root.querySelector(".dot"),
+      state: root.querySelector(".state"),
+      dialog: root.querySelector("dialog"),
+      title: root.querySelector("#review-title"),
+      info: root.querySelector("#review-info"),
+      previews: root.querySelector(".previews"),
+      cancel: root.querySelector(".cancel"),
+      approve: root.querySelector(".approve"),
+    };
+    root.querySelector(".refresh").addEventListener("click", (e) => {
+      if (e.isTrusted) status();
+    });
+    for (const [selector, show] of [[".copy", false], [".view", true]]) {
+      const button = root.querySelector(selector);
+      button.addEventListener("mousedown", (e) => e.preventDefault()); // 선택 유지
+      button.addEventListener("click", (e) => {
+        if (e.isTrusted) restoreSelection(show);
+      });
+    }
+    ui.dialog.addEventListener("cancel", (e) => {
+      e.preventDefault();
+      if (closeReview) closeReview(false);
+    });
+    ui.cancel.addEventListener("click", (e) => {
+      if (e.isTrusted && closeReview) closeReview(false);
+    });
+    return ui;
+  }
+
+  function review({ title, info, approve, entries, onAccept, seconds }) {
+    const u = panel();
+    u.title.textContent = title;
+    u.info.textContent = info;
+    u.approve.hidden = !approve;
+    u.approve.textContent = approve || "";
+    u.cancel.textContent = approve ? "취소" : "닫기";
+    for (const entry of entries) {
+      if (entry.label) {
+        const label = document.createElement("p");
+        label.textContent = entry.label;
+        u.previews.appendChild(label);
+      }
+      const preview = document.createElement("div");
+      preview.className = entry.real ? "preview real" : "preview";
+      const clipped = entry.text.length > PREVIEW_LIMIT;
+      preview.textContent = entry.text.slice(0, PREVIEW_LIMIT) +
+        (entry.truncated || clipped ? "\n… 앞부분만 표시됩니다." : "");
+      u.previews.appendChild(preview);
+    }
+    return new Promise((resolve) => {
+      function accept(e) {
+        if (e.isTrusted) closeReview(true);
+      }
+      let timer;
+      closeReview = (accepted) => {
+        clearTimeout(timer);
+        closeReview = null;
+        u.approve.removeEventListener("click", accept);
+        u.dialog.close();
+        u.previews.replaceChildren();
+        u.info.textContent = "";
+        resolve(accepted);
+        if (accepted && onAccept) onAccept(); // 현재 사용자 입력 이벤트에서 클립보드에 쓴다
+      };
+      u.approve.addEventListener("click", accept);
+      u.dialog.showModal();
+      if (seconds) timer = setTimeout(() => closeReview(false), seconds * 1000);
+    });
+  }
+
+  function showError(res) {
+    if (res.connection === false) connectionLost(res);
+    notify(res.error || "pii-guard 처리에 실패했습니다. 다시 시도하십시오.", "warn");
+  }
+
+  function notify(message, kind = "") {
+    const box = document.createElement("div");
+    box.className = `note ${kind}`;
+    box.textContent = message;
+    panel().notes.appendChild(box);
+    setTimeout(() => box.remove(), kind === "warn" ? 9000 : 6000);
+  }
+
+  function summary(counts) {
+    return Object.entries(counts || {}).map(([k, n]) => `${k} ${n}건`).join(", ");
+  }
+
+  // ── 입력창 ──
+  function editableOf(el) {
+    return el && el.closest ? el.closest('textarea, [contenteditable="true"], [contenteditable=""]') : null;
+  }
+  function composer() {
+    for (const sel of COMPOSERS) {
+      const el = document.querySelector(sel);
+      if (el) return el;
+    }
+    return null;
+  }
+  function isSendButton(b) {
+    if (!b) return false;
+    const id = b.getAttribute("data-testid") || "";
+    if (/send-button|composer-submit/i.test(id)) return true;
+    return SEND_BUTTON.test(b.getAttribute("aria-label") || b.textContent || "");
+  }
+  function textOf(ed) {
+    return ed.tagName === "TEXTAREA" ? ed.value : ed.innerText;
+  }
+
+  function replay(target, event) {
+    replaying = true;
+    try {
+      return target.dispatchEvent(event);
+    } finally {
+      replaying = false;
+    }
+  }
+
+  // 입력창 내용을 바꾼다. 편집기가 붙여넣기를 직접 처리하게 해서 줄바꿈을 지킨다.
+  function insertText(ed, text, replaceAll) {
+    ed.focus();
+    if (ed.tagName === "TEXTAREA") {
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
+      const start = replaceAll ? 0 : ed.selectionStart;
+      const end = replaceAll ? ed.value.length : ed.selectionEnd;
+      setter.call(ed, ed.value.slice(0, start) + text + ed.value.slice(end));
+      ed.selectionStart = ed.selectionEnd = start + text.length;
+      replay(ed, new Event("input", { bubbles: true }));
+      return;
+    }
+    if (replaceAll) {
+      const range = document.createRange();
+      range.selectNodeContents(ed);
+      const sel = window.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(range);
+    }
+    const dt = new DataTransfer();
+    dt.setData("text/plain", text);
+    const handled = !replay(ed, new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true }));
+    if (!handled) document.execCommand("insertText", false, text);
+  }
+
+  // ── 검토 중의 편집·화면 이동 확인 ──
+  async function runAction(target, work, editor = null) {
+    if (pending) {
+      notify("진행 중인 가명 처리를 먼저 완료하십시오.", "warn");
+      return;
+    }
+    const action = { target, editor, text: editor && textOf(editor), url: location.href, cancelled: false };
+    pending = action;
+    try {
+      await work(action);
+    } catch {
+      notify("pii-guard 처리를 완료하지 못했습니다. 다시 시도하십시오.", "warn");
+    } finally {
+      pending = null;
+    }
+  }
+
+  function stillCurrent(action) {
+    return !action.cancelled && action.url === location.href && action.target.isConnected &&
+      (!action.editor || (action.editor.isConnected && textOf(action.editor) === action.text));
+  }
+
+  function requireCurrent(action) {
+    if (stillCurrent(action)) return true;
+    notify("처리 중 내용이나 화면이 바뀌었습니다. 확인 후 다시 시도하십시오.", "warn");
+    return false;
+  }
+
+  function cancelPending() {
+    if (!pending) return;
+    pending.cancelled = true;
+    if (closeReview) closeReview(false);
+  }
+
+  window.addEventListener("input", (e) => {
+    if (replaying) return;
+    if (e.target instanceof HTMLInputElement && e.target.type === "file" && e.target.files.length &&
+        ![...e.target.files].every((file) => ours.has(file))) {
+      e.stopImmediatePropagation(); // 이어지는 change에서 읽고 입력창의 원본 파일을 비운다
+      if (pending && pending.target === e.target) cancelPending();
+      return;
+    }
+    if (pending && pending.editor && (pending.editor === e.target || pending.editor.contains(e.target))) {
+      cancelPending();
+    }
+  }, true);
+
+  // ── 보내기 ──
+  function guardSend(ed, resend) {
+    return runAction(ed, async (action) => {
+      const text = action.text;
+      if (!text.trim()) {
+        resend();
+        return;
+      }
+      const res = await call({ op: "mask_text", text });
+      if (!requireCurrent(action)) return;
+      if (!res.ok || typeof res.text !== "string") {
+        showError(res);
+        return;
+      }
+      if (res.text !== text || TOKEN.test(res.text) || LEGACY_TOKEN.test(res.text)) {
+        const accepted = await review({
+          title: "전송 전 가명 내용 확인",
+          info: "남겨도 되는 내용인지 직접 확인하십시오. 이름 등 일부 정보가 탐지되지 않을 수 있습니다.",
+          approve: "확인하고 보내기",
+          entries: [{ label: summary(res.counts), text: res.text }],
+        });
+        if (!accepted || !requireCurrent(action)) return;
+      }
+      if (res.text === text) {
+        resend();
+        return;
+      }
+      const edited = res.text;
+      insertText(ed, edited, true);
+      action.text = textOf(ed);
+      // 편집기가 가명본을 그대로 넣었는지 확인한다. 페이지는 실제 전송 요청도 검사한다.
+      if (action.text.replace(/\r\n/g, "\n") !== edited.replace(/\r\n/g, "\n")) {
+        notify("입력창을 가명본으로 바꾸지 못했습니다. 글을 확인하고 다시 보내십시오.", "warn");
+        return;
+      }
+      const check = await call({ op: "check", text: action.text });
+      if (!requireCurrent(action)) return;
+      if (!check.ok || check.total !== 0) {
+        showError(check.ok ? { error: "보내기 전 검사에서 개인정보로 보이는 내용이 남았습니다." } : check);
+        return;
+      }
+      resend();
+    }, ed);
+  }
+
+  window.addEventListener("keydown", (e) => {
+    if (replaying || e.key !== "Enter" || e.shiftKey || e.isComposing || e.keyCode === 229) return;
+    const ed = editableOf(e.target);
+    if (!ed || composer() !== ed) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    guardSend(ed, () => {
+      if (composer() !== ed) return;
+      const buttons = ed.closest("form")?.querySelectorAll("button") || document.querySelectorAll("button");
+      const button = [...buttons].find((item) => isSendButton(item) && !item.disabled && item.getAttribute("aria-disabled") !== "true");
+      if (button) {
+        replay(button, new MouseEvent("click", { bubbles: true, cancelable: true }));
+      } else {
+        replay(ed, new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true }));
+      }
+    });
+  }, true);
+
+  window.addEventListener("click", (e) => {
+    if (replaying) return;
+    const button = e.target.closest && e.target.closest("button");
+    if (!isSendButton(button)) return;
+    const ed = composer();
+    if (!ed) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    guardSend(ed, () => {
+      if (button.isConnected && composer() === ed) replay(button, new MouseEvent("click", { bubbles: true, cancelable: true }));
+    });
+  }, true);
+
+  // ── 붙여넣기 ──
+  function captureSelection(ed) {
+    if (ed.tagName === "TEXTAREA") {
+      const start = ed.selectionStart, end = ed.selectionEnd;
+      return () => {
+        ed.focus();
+        ed.setSelectionRange(start, end);
+        return true;
+      };
+    }
+    const sel = window.getSelection();
+    const range = sel && sel.rangeCount && sel.getRangeAt(0).cloneRange();
+    return () => {
+      if (!range || !ed.contains(range.startContainer) || !ed.contains(range.endContainer)) return false;
+      ed.focus();
+      sel.removeAllRanges();
+      sel.addRange(range);
+      return true;
+    };
+  }
+
+  window.addEventListener("paste", (e) => {
+    if (replaying) return;
+    const ed = editableOf(e.target);
+    if (!ed) return;
+    let files = [...(e.clipboardData ? e.clipboardData.files : [])];
+    const text = e.clipboardData ? e.clipboardData.getData("text/plain") : "";
+    if (!files.length && !text) return;
+    // 엑셀·워드에서 텍스트와 화면 그림을 함께 복사하면 텍스트만 받는다.
+    if (text && files.length && files.every((f) => /^image\//.test(f.type))) files = [];
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    const restoreCaret = captureSelection(ed);
+    if (files.length) {
+      guardFiles(ed, files, (dt) => {
+        ed.focus();
+        replay(ed, new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true }));
+      }, ed);
+      return;
+    }
+    runAction(ed, async (action) => {
+      const res = await call({ op: "mask_text", text });
+      if (!requireCurrent(action)) return;
+      if (!res.ok || typeof res.text !== "string") {
+        showError(res);
+        return;
+      }
+      if (res.text !== text || TOKEN.test(res.text) || LEGACY_TOKEN.test(res.text)) {
+        const accepted = await review({
+          title: "붙여넣을 가명 내용 확인",
+          info: "입력창에 넣기 전에 가명 처리된 내용을 확인하십시오.",
+          approve: "가명 내용 붙여넣기",
+          entries: [{ label: summary(res.counts), text: res.text }],
+        });
+        if (!accepted || !requireCurrent(action)) return;
+      }
+      if (!restoreCaret()) {
+        notify("붙여넣을 위치가 바뀌었습니다. 다시 붙여넣으십시오.", "warn");
+        return;
+      }
+      insertText(ed, res.text, false);
+    }, ed);
+  }, true);
+
+  // ── 파일 ──
+  function readBase64(file) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result).split(",", 2)[1] || "");
+      reader.onerror = () => reject(reader.error);
+      reader.readAsDataURL(file);
+    });
+  }
+
+  async function maskFiles(files, action) {
+    const entries = [], problems = [];
+    for (const file of files) {
+      if (!stillCurrent(action)) break;
+      if (UNSCANNABLE.test(file.name) || /^image\//.test(file.type)) {
+        problems.push("그림·압축·구형 오피스 파일은 가명 처리할 수 없어 제외했습니다.");
+        call({ op: "note", code: "file-unscannable" });
+        continue;
+      }
+      if (file.size > MAX_BYTES) {
+        problems.push("5MB가 넘는 파일은 제외했습니다. 필요한 부분만 나눠 주십시오.");
+        call({ op: "note", code: "file-too-large" });
+        continue;
+      }
+      let res;
+      try {
+        res = await call({ op: "mask_file", name: file.name, data: await readBase64(file) });
+      } catch {
+        res = { ok: false, error: "파일을 읽지 못했습니다." };
+      }
+      if (!res.ok || typeof res.preview !== "string") {
+        if (res.connection === false) connectionLost(res);
+        problems.push(res.error || "가명 사본을 미리 볼 수 없습니다. PC의 pii-guard 버전을 확인하십시오.");
+        continue;
+      }
+      const bytes = Uint8Array.from(atob(res.data), (c) => c.charCodeAt(0));
+      const masked = new File([bytes], res.name, { type: res.mime });
+      const counts = summary(res.counts);
+      entries.push({
+        label: counts ? `${masked.name} · ${counts}` : masked.name,
+        file: masked,
+        text: res.preview,
+        truncated: res.truncated,
+      });
+    }
+    [...new Set(problems)].forEach((p) => notify(p, "warn"));
+    return { entries, omitted: files.length - entries.length };
+  }
+
+  function guardFiles(target, files, attach, editor) {
+    return runAction(target, async (action) => {
+      const { entries, omitted } = await maskFiles(files, action);
+      if (!requireCurrent(action) || !entries.length) return;
+      const accepted = await review({
+        title: "첨부할 가명 사본 확인",
+        info: `파일 ${entries.length}개를 첨부합니다.${omitted ? ` 가명 처리되지 않은 ${omitted}개는 제외했습니다.` : ""} 미리보기에 나오지 않는 부분은 로컬에서 확인하십시오.`,
+        approve: "가명 사본 첨부",
+        entries,
+      });
+      if (!accepted || !requireCurrent(action)) return;
+      const dt = new DataTransfer();
+      for (const entry of entries) {
+        ours.add(entry.file);
+        dt.items.add(entry.file);
+      }
+      attach(dt);
+    }, editor);
+  }
+
+  window.addEventListener("drop", (e) => {
+    if (replaying || !e.dataTransfer || !e.dataTransfer.files.length) return;
+    const files = [...e.dataTransfer.files];
+    if (files.every((f) => ours.has(f))) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    const target = e.target, clientX = e.clientX, clientY = e.clientY;
+    guardFiles(target, files, (dt) => {
+      replay(target, new DragEvent("drop", { dataTransfer: dt, bubbles: true, cancelable: true, clientX, clientY }));
+    }, composer());
+  }, true);
+
+  window.addEventListener("change", (e) => {
+    const input = e.target;
+    if (replaying || !(input instanceof HTMLInputElement) || input.type !== "file" || !input.files.length) return;
+    const files = [...input.files];
+    if (files.every((f) => ours.has(f))) return;
+    e.stopImmediatePropagation();
+    input.value = ""; // 승인 없이 원본이 파일 선택창에 남지 않게 한다
+    guardFiles(input, files, (dt) => {
+      input.files = dt.files;
+      replay(input, new Event("input", { bubbles: true }));
+      replay(input, new Event("change", { bubbles: true }));
+    }, composer());
+  }, true);
+
+  // ── 명시적 실명 보기·복사 ──
+  function restoreSelection(show) {
+    const text = String(window.getSelection() || "");
+    if (LEGACY_TOKEN.test(text)) {
+      notify("이전 형식의 가명 토큰은 브라우저에서 복원할 수 없습니다.", "warn");
+      return;
+    }
+    if (!TOKEN.test(text)) {
+      notify("가명 토큰이 든 글을 먼저 선택하십시오.");
+      return;
+    }
+    runAction(panel().state, async (action) => {
+      const res = await call({ op: "restore_text", text });
+      if (!requireCurrent(action)) return;
+      if (!res.ok) {
+        showError(res);
+        return;
+      }
+      if (res.unknown !== 0 || !res.restored || typeof res.text !== "string") {
+        notify("이 매핑표로 복원할 수 없는 토큰이 있습니다.", "warn");
+        return;
+      }
+      const restored = res.text;
+      if (show) {
+        await review({
+          title: "실명 보기",
+          info: "이 내용은 20초 뒤 자동으로 닫힙니다.",
+          entries: [{ real: true, text: restored }],
+          seconds: 20,
+        });
+        return;
+      }
+      await review({
+        title: "실명으로 복사",
+        info: `토큰 ${res.restored}개를 복원해 클립보드에 넣습니다. 붙여넣는 곳에서 실명이 보입니다.`,
+        approve: "실명 복사",
+        entries: [],
+        onAccept: () => {
+          if (!requireCurrent(action)) return;
+          Promise.resolve().then(() => navigator.clipboard.writeText(restored)).then(
+            () => notify("실명으로 복사했습니다.", "ok"),
+            () => notify("실명으로 복사하지 못했습니다. 브라우저 클립보드 권한을 확인하십시오.", "warn"),
+          );
+        },
+      });
+    });
+  }
+
+  // ── 2차 방어(page.js)와의 연결 ──
+  document.addEventListener("pii-guard:check", async (e) => {
+    let req;
+    try {
+      req = JSON.parse(e.detail);
+    } catch {
+      return; // 요청 번호를 모르면 답할 수 없다. page.js는 시간 초과로 막는다
+    }
+    const res = await call({ op: "check", text: req.text });
+    document.dispatchEvent(
+      new CustomEvent("pii-guard:result", { detail: JSON.stringify({ id: req.id, ok: res.ok, total: res.total || 0, error: res.error }) }),
+    );
+  });
+  document.addEventListener("pii-guard:blocked", (e) => {
+    let problem;
+    try {
+      problem = JSON.parse(e.detail);
+    } catch {
+      return;
+    }
+    notify(String(problem.message), "warn");
+    if (problem.code) call({ op: "note", code: String(problem.code) }); // 처리 기록(정해 둔 사유만)
+  });
+
+  // ── 연결·명부 상태 ──
+  let statusSequence = 0;
+  const rosterStatus = {
+    none: "등록된 명부 없음",
+    missing: "명부를 읽을 수 없음",
+    cached: "이전에 읽은 명부 사용 중",
+  };
+
+  function connectionLost(res) {
+    statusSequence += 1;
+    showStatus(res);
+  }
+
+  function showStatus(res) {
+    const u = panel();
+    if (!res.ok) {
+      u.dot.className = "dot off";
+      u.state.textContent = "pii-guard 연결 끊김";
+      return;
+    }
+    const current = typeof res.version === "string" && res.roster === "ok" && Number.isInteger(res.count) && res.count > 0;
+    u.dot.className = `dot ${current ? "on" : "warn"}`;
+    const roster = typeof res.version !== "string" ? "PC 프로그램 버전 확인 필요" :
+      current ? `명부 ${res.count}개 확인` : rosterStatus[res.roster] || "명부 상태 확인 불가";
+    u.state.textContent = `pii-guard 연결됨 · ${roster}`;
+  }
+
+  async function status() {
+    const request = ++statusSequence;
+    const res = await call({ op: "ping" });
+    if (request === statusSequence) showStatus(res);
+  }
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) cancelPending();
+    else status();
+  });
+  window.addEventListener("focus", status);
+  window.addEventListener("blur", () => {
+    if (pending && panel().dialog.open && panel().title.textContent === "실명 보기") cancelPending();
+  });
+  window.addEventListener("online", status);
+  window.addEventListener("pagehide", cancelPending);
+  window.addEventListener("popstate", cancelPending);
+  window.addEventListener("hashchange", cancelPending);
+  setInterval(() => {
+    if (!document.hidden) status();
+  }, 30000);
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", status, { once: true });
+  else status();
+})();

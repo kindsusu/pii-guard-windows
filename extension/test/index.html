@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>pii-guard 확장 시험 페이지</title>
+<style>
+  body { font: 14px "Malgun Gothic", sans-serif; max-width: 720px; margin: 32px auto; color: #111; }
+  #log div { border-bottom: 1px solid #eee; padding: 6px 0; white-space: pre-wrap; }
+  #composer { border: 1px solid #999; border-radius: 8px; min-height: 60px; padding: 8px; }
+  #drop { border: 2px dashed #bbb; padding: 16px; margin-top: 8px; text-align: center; color: #666; }
+</style>
+</head>
+<body>
+<h1>claude.ai 흉내 시험 페이지</h1>
+<p>가짜 데이터로만 시험한다. 서버로 간 요청은 server.py가 기록한다.</p>
+<div id="log"></div>
+<div id="composer" contenteditable="true"></div>
+<button id="send" aria-label="Send message">보내기</button>
+<input id="file" type="file" multiple>
+<div id="drop">여기에 파일을 끌어다 놓기</div>
+<div id="answer">답변 예시: [이름_0001] 고객님께 [전화_0001]로 연락드립니다.</div>
+<script>
+  const composer = document.getElementById("composer");
+  const log = (t) => { const d = document.createElement("div"); d.textContent = t; document.getElementById("log").appendChild(d); };
+  async function send() {
+    const prompt = composer.innerText.trim();
+    if (!prompt) return;
+    try {
+      const r = await fetch("/api/send", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ prompt }) });
+      log("보냄: " + prompt + " → " + r.status);
+      composer.innerHTML = "";
+    } catch (e) { log("보내기 실패: " + e.message); }
+  }
+  async function upload(files) {
+    const form = new FormData();
+    for (const f of files) form.append("file", f, f.name);
+    try {
+      const r = await fetch("/api/upload", { method: "POST", body: form });
+      log("올림: " + [...files].map(f => f.name).join(", ") + " → " + r.status);
+    } catch (e) { log("올리기 실패: " + e.message); }
+  }
+  composer.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); } });
+  document.getElementById("send").addEventListener("click", send);
+  document.getElementById("file").addEventListener("change", (e) => upload(e.target.files));
+  const drop = document.getElementById("drop");
+  drop.addEventListener("dragover", (e) => e.preventDefault());
+  drop.addEventListener("drop", (e) => { e.preventDefault(); upload(e.dataTransfer.files); });
+  composer.addEventListener("paste", (e) => {
+    if (e.clipboardData && e.clipboardData.files.length) { e.preventDefault(); upload(e.clipboardData.files); }
+  });
+</script>
+</body>
+</html>

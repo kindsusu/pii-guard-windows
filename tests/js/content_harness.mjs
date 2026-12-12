@@ -1,0 +1,361 @@
+// 브라우저 이벤트와 PC 프로그램 응답을 흉내 내 검토/취소 동작을 확인한다.
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import vm from "node:vm";
+
+const source = fs.readFileSync(process.argv[2], "utf8");
+const TOKEN = "[이름_ABCDEFGHIJKL_0001]";
+const ORIGINAL = "가짜고객";
+const DRAFT = `${ORIGINAL} 계약`;
+const MASKED = `${TOKEN} 계약`;
+const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+class BrowserEvent {
+  constructor(type, options = {}) {
+    this.type = type;
+    this.isTrusted = false;
+    Object.assign(this, options);
+  }
+  preventDefault() { this.defaultPrevented = true; }
+  stopImmediatePropagation() { this.stopped = true; }
+}
+
+class EventTarget {
+  listeners = new Map();
+  addEventListener(type, callback) {
+    if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+    this.listeners.get(type).add(callback);
+  }
+  removeEventListener(type, callback) { this.listeners.get(type)?.delete(callback); }
+  dispatchEvent(event) {
+    event.target ||= this;
+    for (const callback of this.listeners.get(event.type) || []) {
+      callback(event);
+      if (event.stopped) break;
+    }
+    return !event.defaultPrevented;
+  }
+}
+
+class Element extends EventTarget {
+  isConnected = true;
+  children = [];
+  content = "";
+  open = false;
+  constructor(tagName) { super(); this.tagName = tagName.toUpperCase(); }
+  set textContent(content) { this.content = content; this.children = []; }
+  get textContent() { return this.content + this.children.map((c) => c.textContent).join(""); }
+  appendChild(element) { this.children.push(element); }
+  replaceChildren() { this.children = []; }
+  remove() {}
+  focus() {}
+  getAttribute() { return null; }
+  closest() { return null; }
+  contains(element) { return element === this; }
+  showModal() { this.open = true; }
+  close() { this.open = false; }
+}
+
+class Input extends Element {
+  constructor() { super("input"); }
+  type = "file";
+  files = [];
+  set value(value) {
+    assert.equal(value, "");
+    this.files = [];
+  }
+}
+
+class TextArea extends Element {
+  constructor() { super("textarea"); }
+  contents = "";
+  selectionStart = 0;
+  selectionEnd = 0;
+  get value() { return this.contents; }
+  set value(value) { this.contents = value; }
+  setSelectionRange(start, end) { this.selectionStart = start; this.selectionEnd = end; }
+  closest(selector) { return selector.startsWith("textarea") ? this : null; }
+}
+
+class DataTransfer {
+  files = [];
+  strings = new Map();
+  items = { add: (file) => this.files.push(file) };
+  getData(type) { return this.strings.get(type) || ""; }
+  setData(type, data) { this.strings.set(type, data); }
+}
+
+class Reader {
+  async readAsDataURL(file) {
+    this.result = `data:application/octet-stream;base64,${Buffer.from(await file.arrayBuffer()).toString("base64")}`;
+    this.onload();
+  }
+}
+
+function openPage() {
+  const elements = new Map();
+  const scheduled = new Map();
+  const editor = new TextArea();
+  const input = new Input();
+  const send = new Element("button");
+  send.textContent = "보내기";
+  send.closest = (selector) => selector === "button" ? send : null;
+
+  const document = new EventTarget();
+  const window = new EventTarget();
+  let selected = "";
+  let timerId = 0;
+  const dialogRoot = { querySelector: find };
+  const createElement = (tagName) => {
+    const element = new Element(tagName);
+    element.attachShadow = ({ mode }) => {
+      assert.equal(mode, "closed");
+      return dialogRoot;
+    };
+    return element;
+  };
+  function find(selector) {
+    if (!elements.has(selector)) elements.set(selector, new Element(selector));
+    return elements.get(selector);
+  }
+
+  const sent = [], chosen = [], requested = [], copied = [];
+  const handlers = {
+    ping: () => ({ ok: true, roster: "ok", count: 2, version: "1.2.0" }),
+    note: () => ({ ok: true }),
+    mask_text: (p) => ({
+      ok: true, text: p.text.replaceAll(ORIGINAL, TOKEN),
+      counts: p.text.includes(ORIGINAL) ? { "이름": 1 } : {},
+    }),
+    check: (p) => ({ ok: true, total: p.text.includes(ORIGINAL) ? 1 : 0 }),
+    mask_file: () => ({
+      ok: true, name: "계약.masked.md", data: Buffer.from(MASKED, "utf8").toString("base64"),
+      preview: MASKED, truncated: false, counts: { "이름": 1 }, mime: "text/markdown",
+    }),
+    restore_text: (p) => (
+      { ok: true, text: p.text.replaceAll(TOKEN, ORIGINAL), restored: 1, unknown: 0 }
+    ),
+  };
+
+  send.addEventListener("click", () => sent.push(editor.value));
+  input.addEventListener("input", () => chosen.push([...input.files]));
+  input.addEventListener("change", () => chosen.push([...input.files]));
+  editor.addEventListener("paste", (event) => chosen.push([...event.clipboardData.files]));
+
+  Object.assign(document, {
+    readyState: "complete",
+    hidden: false,
+    body: new Element("body"),
+    createElement,
+    querySelector: () => editor,
+    querySelectorAll: () => [send],
+  });
+  Object.assign(window, { getSelection: () => selected });
+  const context = vm.createContext({
+    document, window, Event: BrowserEvent, MouseEvent: BrowserEvent, KeyboardEvent: BrowserEvent,
+    ClipboardEvent: BrowserEvent, DragEvent: BrowserEvent, CustomEvent: BrowserEvent,
+    HTMLInputElement: Input, HTMLTextAreaElement: TextArea, File, FileReader: Reader, DataTransfer, atob,
+    navigator: { clipboard: { writeText: async (value) => copied.push(value) } },
+    location: { href: "https://chatgpt.com/c/fake" },
+    setTimeout(callback, ms) { scheduled.set(++timerId, { callback, ms }); return timerId; },
+    clearTimeout(id) { scheduled.delete(id); },
+    setInterval(callback, ms) { scheduled.set(++timerId, { callback, ms }); return timerId; },
+    chrome: { runtime: {
+      sendMessage({ payload }, callback) {
+        requested.push(payload);
+        Promise.resolve(handlers[payload.op](payload)).then(callback);
+      },
+    } },
+  });
+  vm.runInContext(source, context);
+  function fire(target, type, options) {
+    const event = new BrowserEvent(type, { target, isTrusted: true, ...options });
+    window.dispatchEvent(event);
+    if (!event.stopped) target.dispatchEvent(event);
+    return event;
+  }
+  function press(selector, trusted = true) {
+    find(selector).dispatchEvent(new BrowserEvent("click", { isTrusted: trusted }));
+  }
+  function fireTimer(ms) {
+    const timer = [...scheduled.values()].find((entry) => entry.ms === ms);
+    assert.ok(timer, `expected timer at ${ms} ms`);
+    timer.callback();
+  }
+  return { editor, input, send, document, window, find, press, fire, fireTimer, sent, chosen, requested, copied,
+    handlers, select: (text) => { selected = text; } };
+}
+
+async function reviewSend() {
+  const app = openPage();
+  app.editor.value = DRAFT;
+  assert.ok(app.fire(app.send, "click").stopped);
+  await tick();
+  assert.equal(app.editor.value, DRAFT);
+  assert.equal(app.find(".previews").textContent.includes(MASKED), true);
+  assert.equal(app.find(".previews").textContent.includes(ORIGINAL), false);
+  app.press(".approve", false); // 페이지가 일으킨 이벤트는 승인할 수 없다
+  await tick();
+  assert.deepEqual(app.sent, []);
+  app.press(".cancel");
+  await tick();
+  assert.deepEqual(app.sent, []);
+  assert.equal(app.find(".previews").textContent, "");
+
+  app.fire(app.editor, "keydown", { key: "Enter" });
+  await tick();
+  app.press(".approve");
+  await tick();
+  assert.deepEqual(app.sent, [MASKED]);
+  assert.equal(app.find(".previews").textContent, "");
+}
+
+async function editedDraft() {
+  const app = openPage();
+  let completeMasking;
+  app.handlers.mask_text = () => new Promise((resolve) => { completeMasking = resolve; });
+  app.editor.value = DRAFT;
+  app.fire(app.send, "click");
+  app.editor.value = "편집한 초안";
+  app.fire(app.editor, "input");
+  app.fire(app.send, "click");
+  completeMasking({ ok: true, text: MASKED });
+  await tick();
+  assert.equal(app.find("dialog").open, false);
+  assert.equal(app.editor.value, "편집한 초안");
+  assert.deepEqual(app.sent, []);
+}
+
+async function editedInReview() {
+  const app = openPage();
+  app.editor.value = DRAFT;
+  app.fire(app.send, "click");
+  await tick();
+  app.editor.value = "이벤트 없이 바뀐 초안";
+  app.press(".approve");
+  await tick();
+  assert.equal(app.editor.value, "이벤트 없이 바뀐 초안");
+  assert.deepEqual(app.sent, []);
+}
+
+async function reviewPastedText() {
+  const app = openPage();
+  const payload = new DataTransfer();
+  payload.setData("text/plain", DRAFT);
+  app.editor.value = " 앞 뒤";
+  app.editor.setSelectionRange(2, 2);
+  const paste = app.fire(app.editor, "paste", { clipboardData: payload });
+  assert.ok(paste.defaultPrevented && paste.stopped);
+  await tick();
+  assert.equal(app.editor.value, " 앞 뒤");
+  assert.ok(app.find(".previews").textContent.includes(MASKED));
+  app.editor.setSelectionRange(4, 4); // 검토 화면에서 선택 위치가 달라질 수 있다
+  app.press(".approve");
+  await tick();
+  assert.equal(app.editor.value, ` 앞${MASKED} 뒤`);
+  assert.deepEqual(app.sent, []);
+}
+
+async function reviewFile() {
+  const app = openPage();
+  const choose = () => {
+    app.input.files = [new File([DRAFT], `${ORIGINAL}.md`, {type: "text/markdown"})];
+    assert.ok(app.fire(app.input, "input").stopped);
+    assert.ok(app.fire(app.input, "change").stopped);
+    assert.deepEqual(app.input.files, []);
+  };
+  choose();
+  await tick();
+  assert.deepEqual(app.chosen, []);
+  assert.ok(app.find(".previews").textContent.includes(MASKED));
+  assert.equal(app.find(".previews").textContent.includes(ORIGINAL), false);
+  app.press(".cancel");
+  await tick();
+  assert.deepEqual(app.chosen, []);
+
+  choose();
+  await tick();
+  app.press(".approve");
+  await tick();
+  assert.equal(app.chosen.length, 2);
+  assert.ok(app.chosen.every(([file]) => file.name === "계약.masked.md"));
+  assert.equal(await app.chosen[0][0].text(), MASKED);
+  assert.equal(app.find(".previews").textContent, "");
+}
+
+async function oldHostFile() {
+  const app = openPage();
+  app.handlers.mask_file = () => ({ ok: true, name: "계약.masked.md" });
+  app.input.files = [new File([DRAFT], "계약.md")];
+  app.fire(app.input, "input");
+  app.fire(app.input, "change");
+  await tick();
+  assert.equal(app.find("dialog").open, false);
+  assert.deepEqual(app.chosen, []);
+  assert.ok(app.find(".notes").textContent.includes("미리 볼 수 없습니다"));
+}
+
+async function explicitRestore() {
+  const app = openPage();
+  app.select(TOKEN);
+  app.document.dispatchEvent(new BrowserEvent("copy", { isTrusted: true }));
+  await tick();
+  assert.ok(!app.requested.some((payload) => payload.op === "restore_text"));
+  assert.deepEqual(app.copied, []);
+
+  app.select(`${TOKEN} [이름_0001]`);
+  app.press(".copy");
+  await tick();
+  assert.ok(!app.requested.some((payload) => payload.op === "restore_text"));
+  app.select(TOKEN);
+  const restore = app.handlers.restore_text;
+  app.handlers.restore_text = () => ({ ok: true, text: DRAFT, restored: 1, unknown: 1 });
+  app.press(".copy");
+  await tick();
+  assert.equal(app.find("dialog").open, false);
+  assert.deepEqual(app.copied, []);
+
+  app.handlers.restore_text = restore;
+  app.press(".copy");
+  await tick();
+  assert.equal(app.find("dialog").open, true);
+  assert.equal(app.find(".previews").textContent, "");
+  assert.deepEqual(app.copied, []);
+  app.press(".approve");
+  await tick();
+  assert.deepEqual(app.copied, [ORIGINAL]);
+
+  app.press(".view");
+  await tick();
+  assert.equal(app.find("dialog").open, true);
+  assert.equal(app.find(".approve").hidden, true);
+  assert.equal(app.find(".previews").textContent, ORIGINAL);
+  app.fireTimer(20000);
+  assert.equal(app.find(".previews").textContent, "");
+  assert.equal(app.find("dialog").open, false);
+}
+
+async function healthChanges() {
+  const app = openPage();
+  await tick();
+  assert.equal(app.find(".state").textContent, "pii-guard 연결됨 · 명부 2개 확인");
+  app.handlers.ping = () => ({ ok: false, connection: false });
+  app.fireTimer(30000);
+  await tick();
+  assert.equal(app.find(".state").textContent, "pii-guard 연결 끊김");
+  app.handlers.ping = () => ({ ok: true, roster: "cached", version: "1.2.0" });
+  app.document.dispatchEvent(new BrowserEvent("visibilitychange"));
+  await tick();
+  assert.equal(app.find(".state").textContent, "pii-guard 연결됨 · 이전에 읽은 명부 사용 중");
+  assert.equal(app.find(".dot").className, "dot warn");
+  app.handlers.ping = () => ({ ok: true }); // 구버전 PC 프로그램
+  app.window.dispatchEvent(new BrowserEvent("online"));
+  await tick();
+  assert.equal(app.find(".state").textContent, "pii-guard 연결됨 · PC 프로그램 버전 확인 필요");
+}
+
+const cases = [
+  reviewSend, editedDraft, editedInReview, reviewPastedText, reviewFile, oldHostFile, explicitRestore, healthChanges,
+];
+for (const fn of cases) await fn();
+console.log(`${cases.length} browser behavior scenarios passed`);
