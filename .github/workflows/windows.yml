@@ -49,8 +49,20 @@ jobs:
         id: build
         if: "!cancelled() && steps.suite.outcome != 'skipped'"
         run: python tools/build_bundle.py
-      - name: Install and exercise the packaged EXE
+      - name: Prepare offline browser fixtures and Korean test font
         if: "!cancelled() && steps.build.outcome == 'success'"
+        id: fixtures
+        run: |
+          python -m pip install playwright==1.56.0
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -m playwright install chromium --no-shell
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $font = Join-Path $env:RUNNER_TEMP 'NanumGothic-Regular.ttf'
+          Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/google/fonts/main/ofl/nanumgothic/NanumGothic-Regular.ttf' -OutFile $font
+          if ((Get-FileHash $font).Hash -ne '76f45ef4a6bcff344c837c95a7dcc26e017e38b5846d5ae0cdcb5b86be2e2d31') { throw 'Unexpected font digest' }
+          "PII_GUARD_SMOKE_KOREAN_FONT=$font" >> $env:GITHUB_ENV
+      - name: Install and exercise the packaged EXE
+        if: "!cancelled() && steps.fixtures.outcome == 'success'"
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: python tools/windows_smoke.py
@@ -72,6 +84,9 @@ jobs:
     if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main'
     needs: windows
     runs-on: ubuntu-latest
+    outputs:
+      sha256: ${{ steps.publish.outputs.sha256 }}
+      version: ${{ steps.publish.outputs.version }}
     permissions:
       contents: write
     steps:
@@ -79,6 +94,7 @@ jobs:
         with:
           name: verified-installer
       - name: Publish the tested binary without rebuilding
+        id: publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -87,4 +103,43 @@ jobs:
           [[ ${#files[@]} == 1 && ${files[0]} =~ ^PII-Guard-Setup-([0-9]+\.[0-9]+\.[0-9]+)\.exe$ ]]
           version="${BASH_REMATCH[1]}"
           sha256sum "${files[0]}" > SHA256SUMS.txt
-          gh release create "v$version" "${files[0]}" SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "PII Guard for Windows $version" --notes "Windows x64. Unsigned installer. Back up your token map, close PII Guard and browsers, then run Setup. See README for scope and limits."
+          echo "sha256=$(cut -d' ' -f1 SHA256SUMS.txt)" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          gh release create "v$version" "${files[0]}" SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "PII Guard for Windows $version" --notes "Windows x64용 공개판입니다. 한국어 오프라인 OCR, 브라우저 연동 점검과 선택형 자동 업데이트를 지원합니다. 설치 파일에 코드 서명이 없어 알 수 없는 게시자로 표시될 수 있습니다. SHA256SUMS.txt와 대조하고 매핑표를 백업한 후 트레이와 브라우저를 종료하세요. 모든 사용자에게 설치되며 Claude Code 관리 설정과 탐색기 메뉴를 등록합니다. 브라우저 확장은 별도로 불러오세요. [설치 및 사용 안내](https://github.com/$GITHUB_REPOSITORY/blob/v$version/README.md)"
+
+  verify-update:
+    needs: release
+    runs-on: windows-2025
+    timeout-minutes: 20
+    env:
+      PYTHONUTF8: '1'
+      PYTHONIOENCODING: utf-8
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: 5b12a6fa9c1ef54b8dc1be366125427d40affaff
+          path: baseline
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Build the previous public version
+        working-directory: baseline
+        run: |
+          python -m pip install -e ".[bundle]"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python tools/build_bundle.py
+      - name: Download the published update and verify an in-place upgrade
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          RELEASE_VERSION: ${{ needs.release.outputs.version }}
+          RELEASE_SHA256: ${{ needs.release.outputs.sha256 }}
+        run: python tools/verify_published_update.py

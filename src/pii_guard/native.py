@@ -6,7 +6,7 @@
 확장 프로그램이 claude.ai에 붙여넣거나 보내거나 올리려는 글·파일을 여기로 넘기면, 이 PC의
 탐지 규칙·명부·매핑표로 가명 처리해 돌려준다. 같은 값은 Claude Code 훅과 같은 토큰이 된다.
 
-요청: {"id": 1, "op": "ping" | "check" | "mask_text" | "restore_text" | "mask_file", ...}
+요청: {"id": 1, "op": "ping" | "diagnose" | "check" | "mask_text" | "restore_text" | "mask_file", ...}
 응답: 응답 JSON(ASCII)을 base64로 만든 뒤 조각으로 나눠 보낸다. 브라우저는 네이티브 연결이
       보내는 메시지 하나를 1MB로 제한하기 때문이다. {"id": 1, "seq": 0, "last": true, "piece": "..."}
 
@@ -113,7 +113,7 @@ class Host:
         from pii_guard import audit
 
         try:
-            if request.get("op") in {"ping", "mask_file", "mask_text", "check"}:
+            if request.get("op") in {"ping", "diagnose", "mask_file", "mask_text", "check"}:
                 try:
                     self.refresh()
                 except Exception:
@@ -131,6 +131,10 @@ class Host:
         try:
             if op == "ping":
                 return {"ok": True, "version": version("pii-guard"), **self._status}
+            if op == "diagnose":
+                # 사용자 입력을 처리하거나 차단 기록·토큰을 만들지 않는다.
+                found = self.guard.find("연락처 010-1234-5678")
+                return {"ok": True, "detected": found.get("전화", 0) == 1}
             if op == "check":
                 found = self.guard.find(str(request.get("text") or ""))
                 if found:

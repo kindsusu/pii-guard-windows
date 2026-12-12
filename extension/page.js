@@ -7,6 +7,9 @@
   // claude.ai: completion·chat_conversations·convert_document / ChatGPT: backend-api·파일 저장소 / Gemini: content-push(파일 올리기)
   const WATCH = /completion|chat_conversations|upload|convert_document|\/files|\/api\/send|\/api\/upload|backend-api|oaiusercontent|content-push\.googleapis/i;
   const MARK = ".masked";
+  document.addEventListener("pii-guard:probe", () => {
+    document.dispatchEvent(new CustomEvent("pii-guard:ready"));
+  });
   let seq = 0;
   const waiting = new Map();
 

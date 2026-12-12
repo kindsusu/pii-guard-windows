@@ -303,7 +303,7 @@ class Desktop:
         if mode == "ocr":
             from tkinter import messagebox
 
-            ko = messagebox.askyesnocancel("PII Guard OCR", "한국어 문서인가요?\n예 = 한국어, 아니요 = 영어. 해당 Windows OCR 언어팩이 필요합니다.")
+            ko = messagebox.askyesnocancel("PII Guard OCR", "한국어 문서인가요?\n예 = 한국어, 아니요 = 영어. 한국어는 내장 인식기도 사용할 수 있습니다. 영어는 Windows 영어 OCR이 필요합니다.")
             if ko is None:
                 return
             paths.extend(["--language", "ko" if ko else "en"])
@@ -314,7 +314,7 @@ class Desktop:
             output.mkdir(parents=True, exist_ok=True)
             code = main([mode, *paths, "--out", str(output)])
             if code and mode == "ocr":
-                return "인식하지 못했습니다. Windows OCR 언어팩, 빈 페이지, 100쪽 제한을 확인하세요."
+                return "인식하지 못했습니다. OCR 구성 요소, 빈 페이지, 100쪽 제한을 확인하세요."
             if code:
                 return "일부 항목을 처리하지 못했습니다. 결과 폴더와 원본 파일 형식을 확인하세요."
             if mode == "ocr":

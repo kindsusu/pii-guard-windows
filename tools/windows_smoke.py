@@ -45,6 +45,7 @@ with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as temp:
     root.mkdir()
     home = root / "사용자"
     os.environ["PII_GUARD_HOME"] = str(home)
+    full_path = os.environ["PATH"]
     os.environ["PATH"] = os.path.expandvars(r"%SystemRoot%\System32;%SystemRoot%")
     subprocess.run([bundle, "setup"], check=True, timeout=180)
     try:
@@ -86,6 +87,16 @@ with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as temp:
         run("ocr", scan, "--language", "en")
         recognized = (root / "스캔.png.ocr.masked.md").read_text(encoding="utf-8")
         assert "[전화_" in recognized and "2345-6789" not in recognized
+        assert (installed.parent / "THIRD-PARTY-NOTICES.txt").is_file()
+        failures = []
+        for script, limit in [("korean_ocr_smoke.py", 300), ("browser_smoke.py", 240)]:
+            try:
+                subprocess.run([sys.executable, str(Path(__file__).with_name(script))],
+                               env={**os.environ, "PATH": full_path}, check=True, timeout=limit)
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+                failures.append(str(exc))
+        if failures:
+            raise RuntimeError("\n".join(failures))
     finally:
         run("setup", "--uninstall")
         check_registration(False)

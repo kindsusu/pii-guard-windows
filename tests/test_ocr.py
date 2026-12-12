@@ -112,3 +112,57 @@ def test_windows_ocr_reads_every_page_or_frame(tmp_path, suffix):
     assert len(pages) == 2
     assert "01023456789" in re.sub(r"\D", "", pages[0])
     assert "01076543210" in re.sub(r"\D", "", pages[1])
+
+
+@pytest.mark.parametrize("native_status", [20, 21])
+def test_korean_uses_installed_local_fallback(source, monkeypatch, native_status):
+    monkeypatch.delenv("PII_GUARD_OCR_ENGINE", raising=False)
+    monkeypatch.setattr(
+        subprocess, "run", lambda *args, **kwargs: subprocess.CompletedProcess([], native_status, b"missing"),
+    )
+    node = ["bundled-node", "ocr_local.cjs"]
+    monkeypatch.setattr(ocr, "_local_command", lambda: node)
+
+    def recognize(renderer, worker, env, timeout):
+        assert worker == node and renderer[0] == str(ocr._windows_powershell())
+        assert env["PII_GUARD_OCR_LANGUAGE"] == "ko-KR"
+        assert 0 < timeout <= ocr.TIMEOUT_SECONDS
+        return subprocess.CompletedProcess(worker, 0, "반납 안내".encode())
+
+    monkeypatch.setattr(ocr, "_recognize_local", recognize)
+    assert ocr.extract(source) == "반납 안내"
+
+
+def test_korean_prefers_windows_ocr(source, monkeypatch):
+    monkeypatch.delenv("PII_GUARD_OCR_ENGINE", raising=False)
+    monkeypatch.setattr(
+        subprocess, "run", lambda *args, **kwargs: subprocess.CompletedProcess([], 0, "반납 안내".encode()),
+    )
+    monkeypatch.setattr(ocr, "_local_command", lambda: pytest.fail("Windows OCR worked"))
+    assert ocr.extract(source) == "반납 안내"
+
+
+def test_forced_korean_fallback_still_fails_on_blank_page(source, monkeypatch):
+    monkeypatch.setenv("PII_GUARD_OCR_ENGINE", "local")
+    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: pytest.fail("Forced local mode"))
+    monkeypatch.setattr(ocr, "_local_command", lambda: ["bundled-node", "ocr_local.cjs"])
+    monkeypatch.setattr(
+        ocr, "_recognize_local", lambda *args: subprocess.CompletedProcess([], 23, b"synthetic-raw-output"),
+    )
+    with pytest.raises(ocr.OcrError, match="글자를 읽지 못한 페이지") as error:
+        ocr.extract(source)
+    assert "synthetic-" not in str(error.value)
+
+
+def test_local_pipeline_propagates_renderer_failure():
+    renderer = [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'fixture'); sys.exit(24)"]
+    node = [sys.executable, "-c", "import sys; print(sys.stdin.buffer.read().decode())"]
+    result = ocr._recognize_local(renderer, node, os.environ.copy(), 10)
+    assert result.returncode == 24
+
+
+def test_local_pipeline_closes_renderer_when_worker_refuses_input():
+    renderer = [sys.executable, "-c", "import time; time.sleep(30)"]
+    node = [sys.executable, "-c", "import sys; sys.exit(23)"]
+    result = ocr._recognize_local(renderer, node, os.environ.copy(), 10)
+    assert result.returncode == 23 and not result.stdout

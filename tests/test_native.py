@@ -33,6 +33,11 @@ def decode(stream: io.BytesIO) -> list[dict]:
     return done
 
 
+def test_diagnose_uses_fixed_sample(host, tmp_path):
+    assert host.handle({"op": "diagnose", "text": "무시"}) == {"ok": True, "detected": True}
+    assert not (tmp_path / "pii-home" / "tokenmap.bin").exists()
+
+
 def test_mask_and_restore_text(host):
     secret = "홍길동 고객 010-1234-5678, 12하 3456 반납"
     masked = host.handle({"op": "mask_text", "text": secret})

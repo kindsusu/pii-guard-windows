@@ -4,6 +4,14 @@
 
 [Windows 테스트](https://github.com/kindsusu/pii-guard-windows/actions/workflows/windows.yml) · [탐지 항목](docs/pii-rules.md) · [MIT 라이선스](LICENSE)
 
+## Windows에 설치하기
+
+1. [최신 정식 릴리스](https://github.com/kindsusu/pii-guard-windows/releases/latest)에서 설치 파일과 SHA256SUMS.txt를 받습니다. PowerShell의 Get-FileHash로 파일의 SHA-256을 대조하세요. 현재 설치 파일은 코드 서명이 없어 Windows에 **알 수 없는 게시자**로 표시될 수 있습니다.
+2. 기존 사용자는 매핑표를 백업하고 트레이와 브라우저를 닫으세요. 설치 파일은 관리자 권한으로 모든 사용자에게 설치되며 Claude Code 관리 설정, 탐색기 메뉴와 브라우저 연결을 등록합니다.
+3. 시작 메뉴에서 **PII Guard**를 엽니다. 브라우저를 쓰려면 아래의 확장 프로그램 설치도 필요합니다. 자동 업데이트는 설정에서 선택할 수 있습니다.
+
+설치 폴더의 THIRD-PARTY-NOTICES.txt와 third-party-licenses에는 배포 구성 요소 목록과 패키지에 동봉된 라이선스 원문이 있습니다.
+
 ## 먼저 확인할 사항
 
 - 개인정보를 전부 찾는다는 보장은 없습니다. AI에 전달하는 가명본을 직접 확인하세요. 이름 사전에 없는 이름, 줄임말, 그림과 도형 안의 글자는 놓칠 수 있습니다.
@@ -50,7 +58,9 @@ $guard = ".venv\Scripts\pii-guard.exe"
 
 ## 브라우저와 명령줄 AI
 
-Chrome 또는 Edge 확장 관리 화면에서 개발자 모드로 설치 폴더의 `extension`을 불러옵니다. 소스에서 쓸 때는 `native-install`로 사용자 연결을 등록한 뒤 저장소의 `extension` 폴더를 불러옵니다. 확장과 PC 프로그램을 함께 업데이트하세요.
+Chrome 또는 Edge 확장 관리 화면에서 개발자 모드로 설치 폴더의 `extension`을 불러옵니다. 소스에서 쓸 때는 `native-install`로 사용자 연결을 등록한 뒤 저장소의 `extension` 폴더를 불러옵니다. 설치판 확장 경로는 **C:\Program Files\pii-guard\extension**입니다. 업데이트 후 확장을 다시 로드하고 대화 탭을 새로 고치세요.
+
+대화 화면의 **연동 점검**은 입력창 유무, 요청 검사기 응답, PC에서 예시 전화번호가 탐지되는지 확인합니다. 초안을 읽거나 메시지를 전송하지 않습니다. 점검을 통과해도 사이트 변경이나 특수 입력 방식에서 보호가 누락될 수 있습니다. 자동 시험은 실제 Chromium과 설치된 프로그램을 사용하지만, 페이지와 요청 대상은 합성한 로컬 시험 환경입니다.
 
 - claude.ai·ChatGPT·Gemini에서 가명 처리한 입력과 첨부 파일을 전송하기 전에 확인합니다. 일반 복사는 가명 상태를 유지합니다. 실명은 선택한 글에 대해 **실명 보기** 또는 **실명 복사**를 눌러야 표시됩니다.
 - 브라우저에 사진·압축 파일·구형 Office 파일·5MB 초과 파일을 직접 첨부하지 않습니다. 표시된 연결 상태와 명부 상태를 확인하세요. 사이트 구조가 바뀌면 보호 기능이 적용되지 않을 수 있습니다. 데스크톱 앱의 채팅 입력은 적용 대상이 아닙니다.
@@ -73,7 +83,7 @@ Chrome 또는 Edge 확장 관리 화면에서 개발자 모드로 설치 폴더�
 
 ## OCR과 큰 파일
 
-트레이의 **OCR 가명 처리** 또는 `pii-guard ocr "스캔.pdf" --language ko`로 PNG, JPEG, BMP, TIFF, 스캔 PDF를 처리합니다. Windows의 해당 OCR 언어 기능이 있어야 합니다. 영어는 `--language en`을 사용하세요. 프로그램은 언어팩을 내려받지 않습니다. 한 번에 100쪽, 5분까지 처리합니다. 읽히지 않는 페이지가 있으면 중단합니다.
+트레이의 **OCR 가명 처리** 또는 `pii-guard ocr "스캔.pdf" --language ko`로 PNG, JPEG, BMP, TIFF, 스캔 PDF를 처리합니다. 한국어는 Windows OCR을 우선 사용하고 한국어 OCR을 시작할 수 없으면 설치 파일에 포함한 Tesseract.js 한국어 모델을 사용합니다. 영어는 `--language en`과 Windows 영어 OCR 기능이 필요합니다. 인식 중에 언어팩을 내려받지 않습니다. 한 번에 100쪽, 5분까지 처리합니다. 읽히지 않는 페이지가 있으면 중단합니다.
 
 원본 이미지는 전송하지 않으며 가명 처리한 Markdown과 보고서를 별도로 만듭니다. 잘못 인식한 이름과 숫자가 남을 수 있습니다. 반드시 원본과 대조하고 검토한 글만 공유하세요. 브라우저의 이미지 차단은 그대로 유지됩니다.
 
@@ -81,6 +91,6 @@ TXT와 LOG는 로컬에서 5MiB 이상이면 파일 전체를 한 번에 읽지 
 
 ## 설치 프로그램 빌드와 배포
 
-소스 배포 묶음을 만든 뒤 Inno Setup 6에서 `ISCC /DAppVersion=1.5.0 tools\windows.iss`로 설치 파일을 만듭니다. 구성 요소를 설치하거나 업데이트하기 전에 실행 중인 트레이와 브라우저를 종료하세요. 설치 후 시작 메뉴의 **PII Guard**를 엽니다. 이 설치 파일로 설치했다면 Windows의 **설치된 앱**에서 제거합니다.
+소스 배포 묶음을 만든 뒤 Inno Setup 6에서 `ISCC /DAppVersion=1.6.0 tools\windows.iss`로 설치 파일을 만듭니다. 구성 요소를 설치하거나 업데이트하기 전에 실행 중인 트레이와 브라우저를 종료하세요. 설치 후 시작 메뉴의 **PII Guard**를 엽니다. 이 설치 파일로 설치했다면 Windows의 **설치된 앱**에서 제거합니다.
 
 저장소 관리자가 GitHub Actions의 **Windows verification**을 main에서 수동 실행하고 **Publish**를 선택하면 Windows 테스트, EXE 검증, 설치·재설치·복원·제거를 모두 통과한 설치 파일만 GitHub Releases에 게시합니다. 일반 푸시에서는 배포하지 않습니다. 코드 서명을 적용하지 않은 배포본은 Windows에 알 수 없는 게시자로 표시될 수 있습니다.

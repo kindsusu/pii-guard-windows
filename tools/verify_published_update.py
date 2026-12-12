@@ -1,0 +1,83 @@
+"""Verify the public release on a fresh Windows runner with the v1.5.0 updater."""
+
+import base64
+import hashlib
+from importlib.metadata import version
+from io import BytesIO
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.error import URLError
+
+from pii_guard import native, setup, updates
+
+
+def ping(exe: Path) -> str:
+    request = BytesIO()
+    native.write_message(request, {"id": 1, "op": "ping"})
+    result = subprocess.run([exe, "native"], input=request.getvalue(), stdout=subprocess.PIPE,
+                            check=True, timeout=90)
+    msg = native.read_message(BytesIO(result.stdout))
+    assert msg and msg["last"]
+    response = json.loads(base64.b64decode(msg["piece"]))
+    assert response["ok"]
+    return response["version"]
+
+
+def verify(root: Path) -> None:
+    expected = os.environ["RELEASE_VERSION"]
+    digest = os.environ["RELEASE_SHA256"]
+    assert version("pii-guard") == "1.5.0"
+    old = Path("baseline/dist/pii-guard/pii-guard.exe").resolve()
+    exe = setup.target_dir() / old.name
+    assert not exe.parent.exists() and not setup.managed_settings_path().exists()
+    os.environ["PII_GUARD_HOME"] = str(root / "profile")
+    subprocess.run([old, "setup"], check=True, timeout=180)
+    assert ping(exe) == "1.5.0"
+    sample = root / "sample.txt"
+    sample.write_bytes("전화 010-1234-5678\r\n".encode())
+    subprocess.run([exe, "mask", sample], check=True, timeout=90)
+    masked = root / "sample.masked.txt"
+    assert "[전화_" in masked.read_text(encoding="utf-8")
+    token_map = root / "profile" / "tokenmap.bin"
+    before = token_map.read_bytes()
+    updates.set_enabled(True)
+    assert updates.enabled() and updates._claim_daily_check() and not updates._claim_daily_check()
+    for attempt in range(5):
+        try:
+            release = updates._latest()
+            if release and release.version == expected:
+                break
+        except (URLError, TimeoutError, updates._UpdateError):
+            if attempt == 4:
+                raise
+        time.sleep(8)
+    else:
+        raise RuntimeError("Published release did not appear in the public update feed")
+    assert release.sha256 == digest
+    installer = root / release.filename
+    updates._download(release, installer)
+    updates._verify(release, installer)
+    with installer.open("rb") as stream:
+        assert hashlib.file_digest(stream, "sha256").hexdigest() == digest
+    print(f"Verified public download {release.filename} ({release.size} bytes), SHA-256 {digest}", flush=True)
+    subprocess.run([installer, "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-"],
+                   check=True, timeout=240)
+    assert ping(exe) == expected
+    assert updates.enabled() and token_map.read_bytes() == before
+    subprocess.run([exe, "doctor"], check=True, timeout=120)
+    subprocess.run([exe, "restore", masked], check=True, timeout=90)
+    assert (root / "sample.restored.txt").read_bytes() == sample.read_bytes()
+    print(f"Verified installed upgrade from 1.5.0 to {expected}, saved preference and original token restoration.")
+
+
+if __name__ == "__main__":
+    if (sys.platform != "win32" or os.getenv("GITHUB_ACTIONS") != "true"
+            or os.getenv("RUNNER_ENVIRONMENT") != "github-hosted" or not __debug__):
+        sys.exit("Only supported on a disposable hosted Windows runner with assertions enabled.")
+    with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as tmp:
+        verify(Path(tmp))

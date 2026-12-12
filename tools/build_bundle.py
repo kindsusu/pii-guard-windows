@@ -62,7 +62,7 @@ def build_kordoc() -> None:
     print("2. kordoc과 node.exe 넣기")
     target = OUT / "kordoc"
     target.mkdir(parents=True, exist_ok=True)
-    for name in ("package.json", "package-lock.json"):
+    for name in ("package.json", "package-lock.json", "ocr_local.cjs"):
         shutil.copy2(ROOT / "tools" / "kordoc" / name, target / name)
     npm = shutil.which("npm")
     node = shutil.which("node")
@@ -104,6 +104,8 @@ def main() -> None:
     copy_installer()
     shutil.copy2(ROOT / "LICENSE", OUT / "LICENSE.txt")
     shutil.copy2(ROOT / "README.md", OUT / "README.md")
+    from bundle_notices import write_notices
+    write_notices(OUT)
     size = sum(f.stat().st_size for f in OUT.rglob("*") if f.is_file())
     print(f"완료: {OUT}  ({size / 1024 / 1024:.0f}MB)")
 

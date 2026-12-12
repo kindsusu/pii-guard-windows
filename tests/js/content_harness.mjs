@@ -354,8 +354,35 @@ async function healthChanges() {
   assert.equal(app.find(".state").textContent, "pii-guard 연결됨 · PC 프로그램 버전 확인 필요");
 }
 
+async function diagnose() {
+  const app = openPage();
+  app.editor.value = DRAFT;
+  app.handlers.diagnose = () => ({ ok: true, detected: true });
+  await tick();
+  app.requested.length = 0;
+  app.press(".diagnose", false);
+  assert.equal(app.requested.length, 0);
+  app.press(".diagnose");
+  await tick();
+  assert.match(app.find(".diagnosis").textContent, /검사기가 응답하지/);
+  app.document.addEventListener("pii-guard:probe", () =>
+    app.document.dispatchEvent(new BrowserEvent("pii-guard:ready")));
+  app.press(".diagnose");
+  await tick();
+  assert.match(app.find(".diagnosis").textContent, /점검 통과/);
+  app.handlers.diagnose = () => ({ ok: false });
+  app.press(".diagnose");
+  await tick();
+  assert.match(app.find(".diagnosis").textContent, /PC 프로그램 연결/);
+  assert.equal(app.editor.value, DRAFT);
+  assert.equal(app.sent.length, 0);
+  assert.equal(JSON.stringify(app.requested), JSON.stringify(Array(3).fill({ op: "diagnose" })));
+  app.fireTimer(15000);
+  assert.ok(app.find(".diagnosis").hidden);
+}
+
 const cases = [
-  reviewSend, editedDraft, editedInReview, reviewPastedText, reviewFile, oldHostFile, explicitRestore, healthChanges,
+  diagnose, reviewSend, editedDraft, editedInReview, reviewPastedText, reviewFile, oldHostFile, explicitRestore, healthChanges,
 ];
 for (const fn of cases) await fn();
 console.log(`${cases.length} browser behavior scenarios passed`);

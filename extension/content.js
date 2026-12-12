@@ -64,7 +64,8 @@
       </style>
       <div class="bar">
         <div class="notes" aria-live="polite"></div>
-        <div class="tool"><span class="dot" aria-hidden="true"></span><span class="state" role="status">pii-guard 연결 확인 중</span><button type="button" class="refresh">새로고침</button><button type="button" class="view">실명 보기</button><button type="button" class="copy">실명 복사</button></div>
+        <div class="diagnosis note" role="status" hidden></div>
+        <div class="tool"><span class="dot" aria-hidden="true"></span><span class="state" role="status">pii-guard 연결 확인 중</span><button type="button" class="refresh">새로고침</button><button type="button" class="diagnose">연동 점검</button><button type="button" class="view">실명 보기</button><button type="button" class="copy">실명 복사</button></div>
       </div>
       <dialog aria-labelledby="review-title" aria-describedby="review-info">
         <h2 id="review-title"></h2>
@@ -86,6 +87,33 @@
     };
     root.querySelector(".refresh").addEventListener("click", (e) => {
       if (e.isTrusted) status();
+    });
+    const diagnose = root.querySelector(".diagnose");
+    const result = root.querySelector(".diagnosis");
+    let hideResult;
+    diagnose.addEventListener("click", async (e) => {
+      if (!e.isTrusted || diagnose.disabled) return;
+      diagnose.disabled = true;
+      clearTimeout(hideResult);
+      result.hidden = false;
+      result.className = "diagnosis note";
+      result.textContent = "입력창과 PC 프로그램을 점검하고 있습니다.";
+      // 페이지에는 신호만 보내고 PC에는 점검 명령만 보낸다. 초안은 읽지 않는다.
+      let ready = false;
+      const onReady = () => { ready = true; };
+      document.addEventListener("pii-guard:ready", onReady);
+      document.dispatchEvent(new CustomEvent("pii-guard:probe"));
+      document.removeEventListener("pii-guard:ready", onReady);
+      const url = location.href;
+      const res = await call({ op: "diagnose" });
+      const problem = url !== location.href ? "화면이 바뀌었습니다. 다시 점검하세요." :
+        !composer() ? "채팅 입력창을 찾지 못했습니다. 대화 화면에서 다시 점검하세요." :
+        !ready ? "요청 검사기가 응답하지 않습니다. 페이지를 새로 고치세요." :
+        !res.ok || !res.detected ? "PC 프로그램 연결과 버전, 명부 설정을 확인하세요." : "";
+      result.textContent = problem || "점검 통과 · 입력창, 요청 검사기 응답, PC의 예시 전화번호 탐지";
+      result.className = "diagnosis note " + (problem ? "warn" : "ok");
+      diagnose.disabled = false;
+      hideResult = setTimeout(() => { result.hidden = true; }, 15000);
     });
     for (const [selector, show] of [[".copy", false], [".view", true]]) {
       const button = root.querySelector(selector);
@@ -214,7 +242,15 @@
     const dt = new DataTransfer();
     dt.setData("text/plain", text);
     const handled = !replay(ed, new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true }));
-    if (!handled) document.execCommand("insertText", false, text);
+    if (!handled) {
+      // 기본 편집기의 동기 input은 승인한 가명본 삽입으로 발생한다.
+      replaying = true;
+      try {
+        document.execCommand("insertText", false, text);
+      } finally {
+        replaying = false;
+      }
+    }
   }
 
   // ── 검토 중의 편집·화면 이동 확인 ──

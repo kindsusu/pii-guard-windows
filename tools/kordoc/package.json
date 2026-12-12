@@ -4,7 +4,9 @@
   "description": "pii-guard가 한글(HWP·HWPX)·워드·PDF를 글로 읽을 때 쓰는 kordoc (PC 안에서만 실행, KORDOC_OFFLINE=1)",
   "license": "MIT",
   "dependencies": {
-    "kordoc": "4.25.63"
+    "@tesseract.js-data/kor": "1.0.0",
+    "kordoc": "4.25.63",
+    "tesseract.js": "6.0.1"
   },
   "devDependencies": {
     "@rhwp/core": "^0.9.2"

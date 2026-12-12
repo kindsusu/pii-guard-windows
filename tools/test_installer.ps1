@@ -26,6 +26,10 @@ function Invoke-Installer([string]$Program) {
 Invoke-Installer $file
 if (-not (Test-Path $exe) -or -not (Test-Path $managed)) { throw "Install incomplete" }
 $env:Path = "$env:SystemRoot\System32;$env:SystemRoot"
+$notices = Get-Content (Join-Path $folder 'THIRD-PARTY-NOTICES.txt') -Raw
+if ($notices -notmatch '@tesseract.js-data/kor' -or $notices -notmatch 'Node.js' -or $notices -notmatch 'CPython') {
+    throw "Bundled runtime notices missing"
+}
 & $exe doctor
 if ($LASTEXITCODE) { throw "Doctor failed" }
 $inputFile = Join-Path $env:RUNNER_TEMP 'synthetic.txt'
