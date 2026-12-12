@@ -149,7 +149,7 @@ class ReviewPanel:
         return None
 
     def state(self):
-        node = self.node(lambda item: attrs(item).get("role") == "status")
+        node = self.node(lambda item: "state" in attrs(item).get("class", "").split())
         return content(node) if node else ""
 
     def dialog(self):
@@ -163,7 +163,9 @@ class ReviewPanel:
             self.page.wait_for_timeout(100)
         notes = self.node(lambda item: "notes" in attrs(item).get("class", "").split())
         detail = content(notes).strip() if notes else ""
-        raise AssertionError(f"{description} timed out. Extension status: {self.state()!r}. {detail}")
+        diagnosis = self.node(lambda item: "diagnosis" in attrs(item).get("class", "").split())
+        result = content(diagnosis) if diagnosis else ""
+        raise AssertionError(f"{description} timed out. Extension status: {self.state()!r}. {detail} {result}")
 
     def review(self, title, phone):
         dialog = self.wait_for(self.dialog, f"{title} dialog")
@@ -185,7 +187,7 @@ class ReviewPanel:
         )
         self.click_node(button)
         self.wait_for(
-            lambda: "점검 통과" in self.state() or self.node(
+            lambda: self.node(
                 lambda item: "diagnosis" in attrs(item).get("class", "").split()
                 and "점검 통과" in content(item)
             ),
