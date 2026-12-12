@@ -23,7 +23,20 @@ function Invoke-Installer([string]$Program) {
     $result = Start-Process -FilePath $Program -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-' -Wait -PassThru
     if ($result.ExitCode) { throw "Setup returned $($result.ExitCode)" }
 }
+$python = (Get-Command python).Source
+function Confirm-InstalledVersion([string]$Expected) {
+    & $python tools\verify_published_update.py --check-installed $Expected
+    if ($LASTEXITCODE) { throw "Unexpected installed version" }
+}
+$old = Join-Path $env:RUNNER_TEMP 'PII-Guard-Setup-1.6.0.exe'
+if ($env:CHECK_PREVIOUS_RELEASE -eq 'true') {
+    Invoke-WebRequest -Uri 'https://github.com/kindsusu/pii-guard-windows/releases/download/v1.6.0/PII-Guard-Setup-1.6.0.exe' -OutFile $old
+    if ((Get-FileHash $old).Hash -ne 'e50ad9de6e00285310440a348b10a46143c60a8cf772109110cedc3b130ab3a0') {
+        throw "Previous installer digest mismatch"
+    }
+}
 Invoke-Installer $file
+Confirm-InstalledVersion $version
 if (-not (Test-Path $exe) -or -not (Test-Path $managed)) { throw "Install incomplete" }
 $env:Path = "$env:SystemRoot\System32;$env:SystemRoot"
 $notices = Get-Content (Join-Path $folder 'THIRD-PARTY-NOTICES.txt') -Raw
@@ -38,7 +51,12 @@ $inputFile = Join-Path $env:RUNNER_TEMP 'synthetic.txt'
 if ($LASTEXITCODE) { throw "Mask failed" }
 $map = Join-Path $env:PII_GUARD_HOME 'tokenmap.bin'
 $before = (Get-FileHash $map).Hash
+# Reproduce the metadata left by an older bundle without changing the user profile.
+$stale = Join-Path $folder '_internal\pii_guard-1.5.0.dist-info'
+New-Item -ItemType Directory -Path $stale -ErrorAction Stop | Out-Null
+"Metadata-Version: 2.1`nName: pii-guard`nVersion: 1.5.0`n" | Set-Content (Join-Path $stale 'METADATA') -Encoding ascii
 Invoke-Installer $file
+Confirm-InstalledVersion $version
 & $exe restore (Join-Path $env:RUNNER_TEMP 'synthetic.masked.txt')
 if ($LASTEXITCODE) { throw "Restore after upgrade failed" }
 $restored = Join-Path $env:RUNNER_TEMP 'synthetic.restored.txt'
@@ -46,6 +64,24 @@ if ((Get-FileHash $restored).Hash -ne (Get-FileHash $inputFile).Hash) { throw "R
 Invoke-Installer (Join-Path $folder 'unins000.exe')
 if ((Test-Path $exe) -or (Test-Path $managed) -or (Get-FileHash $map).Hash -ne $before) {
     throw "Uninstall did not preserve user data or clean registration"
+}
+if ($env:CHECK_PREVIOUS_RELEASE -eq 'true') {
+    $env:PII_GUARD_HOME = Join-Path $env:RUNNER_TEMP 'previous-installer-profile'
+    Invoke-Installer $old
+    Confirm-InstalledVersion '1.6.0'
+    $previousInput = Join-Path $env:RUNNER_TEMP 'previous.txt'
+    '010-3344-5566' | Set-Content -Path $previousInput -Encoding utf8
+    & $exe mask $previousInput
+    if ($LASTEXITCODE) { throw "Previous installer mask failed" }
+    Invoke-Installer $file
+    Confirm-InstalledVersion $version
+    & $exe restore (Join-Path $env:RUNNER_TEMP 'previous.masked.txt')
+    if ($LASTEXITCODE) { throw "Previous installer upgrade restore failed" }
+    if ((Get-FileHash (Join-Path $env:RUNNER_TEMP 'previous.restored.txt')).Hash -ne (Get-FileHash $previousInput).Hash) {
+        throw "Previous installer upgrade round trip changed"
+    }
+    Invoke-Installer (Join-Path $folder 'unins000.exe')
+    Write-Host "Verified upgrade from published 1.6.0 installer to $version including original token restoration."
 }
 Write-Host "Installer verification complete. Install, reinstall, restore, uninstall, retained map."
 (Get-FileHash $file -Algorithm SHA256).Hash

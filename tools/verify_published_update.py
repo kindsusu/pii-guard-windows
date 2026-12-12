@@ -28,6 +28,13 @@ def ping(exe: Path) -> str:
     return response["version"]
 
 
+def verify_installed(exe: Path, expected: str) -> None:
+    metadata = sorted(p.name for p in (exe.parent / "_internal").glob("pii_guard-*.dist-info"))
+    reported = ping(exe)
+    print(f"Installed native host reports {reported}, expected {expected}, metadata {metadata}", flush=True)
+    assert reported == expected and metadata == [f"pii_guard-{expected}.dist-info"]
+
+
 def verify(root: Path) -> None:
     expected = os.environ["RELEASE_VERSION"]
     digest = os.environ["RELEASE_SHA256"]
@@ -67,7 +74,7 @@ def verify(root: Path) -> None:
     print(f"Verified public download {release.filename} ({release.size} bytes), SHA-256 {digest}", flush=True)
     subprocess.run([installer, "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-"],
                    check=True, timeout=240)
-    assert ping(exe) == expected
+    verify_installed(exe, expected)
     assert updates.enabled() and token_map.read_bytes() == before
     subprocess.run([exe, "doctor"], check=True, timeout=120)
     subprocess.run([exe, "restore", masked], check=True, timeout=90)
@@ -79,5 +86,8 @@ if __name__ == "__main__":
     if (sys.platform != "win32" or os.getenv("GITHUB_ACTIONS") != "true"
             or os.getenv("RUNNER_ENVIRONMENT") != "github-hosted" or not __debug__):
         sys.exit("Only supported on a disposable hosted Windows runner with assertions enabled.")
+    if len(sys.argv) == 3 and sys.argv[1] == "--check-installed":
+        verify_installed(setup.target_dir() / "pii-guard.exe", sys.argv[2])
+        sys.exit(0)
     with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as tmp:
         verify(Path(tmp))

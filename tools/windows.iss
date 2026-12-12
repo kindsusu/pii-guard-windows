@@ -33,6 +33,11 @@ Name: "ko"; MessagesFile: "compiler:Languages\Korean.isl"
 #endif
 Name: "en"; MessagesFile: "compiler:Default.isl"
 
+[InstallDelete]
+; importlib.metadata may select an older version if two package directories coexist.
+; This pattern targets only the app's bundled package metadata.
+Type: filesandordirs; Name: "{app}\_internal\pii_guard-*.dist-info"
+
 [Files]
 Source: "..\dist\pii-guard\*"; DestDir: "{app}"; Excludes: "*.cmd,설정.json"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\dist\pii-guard\설정.json"; DestDir: "{app}"; Flags: onlyifdoesntexist
