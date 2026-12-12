@@ -13,6 +13,7 @@ from typing import Any
 import regex as re
 from presidio_analyzer import AnalyzerEngine
 
+from pii_guard import streaming
 from pii_guard.detector import detect
 from pii_guard.documents import DOC_SUFFIXES
 from pii_guard.masking import (
@@ -176,8 +177,9 @@ class FileReport:
 class _Masker:
     """칸 값 변환기. 같은 값은 한 번만 분석한다."""
 
-    def __init__(self, analyzer: AnalyzerEngine, tokens: TokenMap, report: FileReport):
+    def __init__(self, analyzer: AnalyzerEngine, tokens: TokenMap, report: FileReport, *, cache: bool = True):
         self.analyzer, self.tokens, self.report = analyzer, tokens, report
+        self._use_cache = cache
         self._cache: dict[str, tuple[str, MaskStats]] = {}
 
     def text(self, value: str, where: str) -> str:
@@ -185,7 +187,9 @@ class _Masker:
             return value
         hit = self._cache.get(value)
         if hit is None:
-            hit = self._cache[value] = mask_text(self.analyzer, value, self.tokens, where=where)
+            hit = mask_text(self.analyzer, value, self.tokens, where=where)
+            if self._use_cache:
+                self._cache[value] = hit
         masked, stats = hit
         self.report.stats.add(stats)
         if _LONG_NUMBER.search(masked):
@@ -248,7 +252,9 @@ def read_text(path: Path) -> tuple[str, str]:
     raw = path.read_bytes()
     if raw.startswith(codecs.BOM_UTF8):
         return raw[3:].decode("utf-8"), "utf-8-sig"
-    if raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):  # 메모장·PowerShell의 UTF-16
+    if raw.startswith(codecs.BOM_UTF16_BE):
+        return raw[len(codecs.BOM_UTF16_BE):].decode("utf-16-be"), "utf-16-be"
+    if raw.startswith(codecs.BOM_UTF16_LE):  # 메모장·PowerShell의 UTF-16
         return raw.decode("utf-16"), "utf-16"
     for encoding in ("utf-8", "cp949"):
         try:
@@ -260,6 +266,8 @@ def read_text(path: Path) -> tuple[str, str]:
 
 def write_text(path: Path, text: str, encoding: str) -> None:
     with open(path, "w", encoding=encoding, newline="") as fh:
+        if encoding == "utf-16-be":
+            fh.write("\ufeff")
         fh.write(text)
 
 
@@ -318,6 +326,8 @@ def mask_file(src: Path, dst: Path, analyzer: AnalyzerEngine, tokens: TokenMap) 
         return _mask_xlsx(src, dst, analyzer, tokens)
     if suffix in DOC_SUFFIXES:
         return _mask_document(src, dst, analyzer, tokens)
+    if streaming.supported(src):
+        return _mask_large_text(src, dst, analyzer, tokens)
     text, encoding = read_text(src)
     if suffix in TABLE_SUFFIXES:
         report = FileReport("표(csv)")
@@ -331,6 +341,27 @@ def mask_file(src: Path, dst: Path, analyzer: AnalyzerEngine, tokens: TokenMap) 
         masker = _Masker(analyzer, tokens, report)
         masked = "".join(masker.text(chunk, f"{n}행~") for n, chunk in text_chunks(text))
     write_text(dst, masked, encoding)
+    return report
+
+
+def _mask_large_text(src: Path, dst: Path, analyzer: AnalyzerEngine, tokens: TokenMap) -> FileReport:
+    report = FileReport("대용량 텍스트")
+    masker = _Masker(analyzer, tokens, report, cache=False)
+    limits = [(report.stats.review, 50), (report.leftovers, 30)]
+    omitted = [0, 0]
+
+    def transform(chunk: str, where: str) -> str:
+        masked = masker.text(chunk, where)
+        for index, (items, limit) in enumerate(limits):
+            if len(items) > limit:
+                omitted[index] += len(items) - limit
+                del items[limit:]
+        return masked
+
+    streaming.mask_stream(src, dst, transform)
+    for label, count in zip(("검토 항목", "긴 숫자 위치"), omitted):
+        if count:
+            report.notes.append(f"{label} {count}건은 리포트 분량을 줄이기 위해 생략함")
     return report
 
 
@@ -510,6 +541,8 @@ def restore_file(src: Path, dst: Path, tokens: TokenMap) -> RestoreStats:
                         cell.comment.text = restore_text(cell.comment.text, tokens, stats)
         wb.save(dst)
         return stats
+    if streaming.supported(src):
+        return streaming.restore_stream(src, dst, tokens)
     text, encoding = read_text(src)
     if suffix in TABLE_SUFFIXES:
         rows, delimiter, terminator = _csv_rows(text, suffix)

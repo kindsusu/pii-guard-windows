@@ -77,6 +77,15 @@ with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as temp:
         assert phone not in masked_clip and "[전화_" in masked_clip
         run("clip", "--restore")
         assert clipboard.get_text() == text
+        from PIL import Image, ImageDraw, ImageFont
+        page = Image.new("RGB", (1600, 360), "white")
+        font = ImageFont.truetype(str(Path(os.environ["SystemRoot"]) / "Fonts" / "arial.ttf"), 106)
+        ImageDraw.Draw(page).text((70, 108), "PHONE  010-2345-6789", font=font, fill="black")
+        scan = root / "스캔.png"
+        page.save(scan)
+        run("ocr", scan, "--language", "en")
+        recognized = (root / "스캔.png.ocr.masked.md").read_text(encoding="utf-8")
+        assert "[전화_" in recognized and "2345-6789" not in recognized
     finally:
         run("setup", "--uninstall")
         check_registration(False)
@@ -88,4 +97,8 @@ with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as temp:
         else:
             raise AssertionError("Explorer registration remains after uninstall")
     assert token_map.is_file()
+    # Install only into an initially absent directory on this disposable runner.
+    # Leave Program Files clean for the independent setup/upgrade/uninstall test.
+    import shutil
+    shutil.move(str(installed.parent), str(root / "completed-smoke"))
     print("Verified installation, doctor, file and clipboard round trips, HWPX and unregistration.")

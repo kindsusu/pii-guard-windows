@@ -93,7 +93,9 @@ def _claim_daily_check() -> bool:
         now = int(time.time())
         if last and now - _DAY < last < now + _DAY:
             return False
-        path.write_text(str(now), encoding="ascii")
+        temporary = path.with_suffix(".tmp")
+        temporary.write_text(str(now), encoding="ascii")
+        temporary.replace(path)
         return True
 
 
@@ -108,8 +110,9 @@ def _select_release(payload: object, current: str) -> _Release | None:
         raise _UpdateError("설치된 버전 번호를 확인할 수 없습니다.")
     if not isinstance(payload, dict):
         raise _UpdateError("GitHub 릴리스 응답 형식이 올바르지 않습니다.")
+    published = payload.get("published_at")
     if (payload.get("draft") is not False or payload.get("prerelease") is not False
-            or not payload.get("published_at")):
+            or not isinstance(published, str) or not published):
         return None
     tag = payload.get("tag_name")
     offered = _version_tuple(tag[1:]) if isinstance(tag, str) and tag.startswith("v") else None
@@ -171,7 +174,7 @@ def _open(url: str, *, allow_cdn: bool = False):
             exc.close()
             if exc.code not in (301, 302, 303, 307, 308):
                 raise
-            next_url = exc.headers.get("Location", "")
+            next_url = exc.headers.get("Location", "") if exc.headers else ""
             if not (allow_cdn and _cdn_url(next_url)):
                 raise _UpdateError("업데이트 요청이 공식 GitHub 다운로드 주소를 벗어났습니다.") from None
             continue
@@ -243,7 +246,8 @@ def _confirm(message: str) -> bool:
 def _launch(path: Path) -> None:
     if not _available():
         raise _UpdateError("이 환경에서는 Windows 설치 프로그램을 실행할 수 없습니다.")
-    os.startfile(str(path.resolve()), "open")
+    path = path.resolve()
+    os.startfile(str(path), "open", cwd=path.parent)
 
 
 def _remove_old_installers() -> None:
@@ -278,7 +282,6 @@ def _apply(release: _Release, *, manual: bool) -> str:
     if not manual and not enabled():
         return ""
     _state_dir().mkdir(parents=True, exist_ok=True)
-    _remove_old_installers()
     folder = Path(tempfile.mkdtemp(prefix="installer-", dir=_state_dir()))
     path = folder / release.filename
     launched = False
@@ -316,6 +319,7 @@ def _run(*, manual: bool) -> str:
     try:
         if not manual and not _claim_daily_check():
             return ""
+        _remove_old_installers()
         release = _latest()
         if release is None:
             return "설치할 새 안정 버전이 없습니다." if manual else ""

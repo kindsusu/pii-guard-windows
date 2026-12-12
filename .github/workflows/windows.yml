@@ -4,6 +4,12 @@ on:
     branches: [main, "release/**"]
   pull_request:
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the tested installer as a stable release on main
+        type: boolean
+        required: true
+        default: false
 
 permissions:
   contents: read
@@ -48,3 +54,37 @@ jobs:
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: python tools/windows_smoke.py
+      - name: Compile and test installer lifecycle
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: ./tools/test_installer.ps1
+      - name: Stage verified installer for requested release
+        if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: verified-installer
+          path: dist/PII-Guard-Setup-*.exe
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  release:
+    if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main'
+    needs: windows
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-installer
+      - name: Publish the tested binary without rebuilding
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          files=(PII-Guard-Setup-*.exe)
+          [[ ${#files[@]} == 1 && ${files[0]} =~ ^PII-Guard-Setup-([0-9]+\.[0-9]+\.[0-9]+)\.exe$ ]]
+          version="${BASH_REMATCH[1]}"
+          sha256sum "${files[0]}" > SHA256SUMS.txt
+          gh release create "v$version" "${files[0]}" SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "PII Guard for Windows $version" --notes "Windows x64. Unsigned installer. Back up your token map, close PII Guard and browsers, then run Setup. See README for scope and limits."

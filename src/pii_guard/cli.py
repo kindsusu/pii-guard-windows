@@ -468,6 +468,33 @@ def cmd_native_install(args) -> int:
     return 0
 
 
+def cmd_ocr(args) -> int:
+    from pii_guard import ocr
+    from pii_guard.files import _mask_document
+
+    src = Path(args.file)
+    try:
+        text = ocr.extract(src, args.language)
+    except ocr.OcrError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    analyzer = build(load_config())
+    directory = Path(args.out) if args.out else src.parent
+    directory.mkdir(parents=True, exist_ok=True)
+    with map_lock():
+        tokens = TokenMap.load()
+        stem, _ = mask_text(analyzer, src.stem, tokens)
+        target = available(directory / f"{stem}{src.suffix.lower()}.ocr.masked.md", report=True)
+        report = _mask_document(src, target, analyzer, tokens, text=text)
+        tokens.save()
+    report.source_kind = "Windows OCR → Markdown"
+    report.notes = ["OCR은 글자나 숫자를 잘못 읽을 수 있습니다. 원본과 대조한 뒤 가명본만 공유하세요."]
+    target.with_suffix(".report.md").write_text(render_report(target.name, report), encoding="utf-8")
+    audit.record("명령", "OCR", "가명본", counts=report.stats.replaced, target=target.name)
+    print(f"{target}  (가명 처리 {report.stats.total}건) 원본과 대조 후 사용하세요.")
+    return 0
+
+
 def cmd_desktop(args) -> int:
     from pii_guard import desktop
 
@@ -506,6 +533,12 @@ def main(argv: list[str] | None = None) -> int:
 
     parser = argparse.ArgumentParser(prog="pii-guard", description="개인정보를 PC에서 가명 토큰으로 바꾸고 복원한다")
     sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("ocr", help="이미지와 스캔 PDF를 로컬 OCR로 읽어 가명 Markdown 생성")
+    p.add_argument("file")
+    p.add_argument("--language", choices=("ko", "en"), default="ko")
+    p.add_argument("-o", "--out")
+    p.set_defaults(func=cmd_ocr)
 
     p = sub.add_parser("desktop", help="Windows 트레이와 파일 검토 창")
     p.add_argument("--self-test", action="store_true")

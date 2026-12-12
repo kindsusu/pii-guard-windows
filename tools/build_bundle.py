@@ -102,6 +102,8 @@ def main() -> None:
     build_kordoc()
     copy_extension()
     copy_installer()
+    shutil.copy2(ROOT / "LICENSE", OUT / "LICENSE.txt")
+    shutil.copy2(ROOT / "README.md", OUT / "README.md")
     size = sum(f.stat().st_size for f in OUT.rglob("*") if f.is_file())
     print(f"완료: {OUT}  ({size / 1024 / 1024:.0f}MB)")
 

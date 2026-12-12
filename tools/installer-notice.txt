@@ -1,0 +1,10 @@
+﻿이 설치 프로그램은 모든 사용자에게 PII Guard를 설치합니다.
+Claude Code 관리형 훅과 탐색기 메뉴, Chrome·Edge 네이티브 호스트를 등록합니다.
+브라우저 확장 프로그램은 별도로 불러와야 합니다.
+설치 또는 업데이트 전에 트레이, 터미널과 브라우저를 닫아 주세요.
+사용자별 매핑표는 제거 후에도 남습니다. 기존 매핑표를 먼저 백업하세요.
+
+Installs PII Guard for all users and registers Claude Code managed hooks, Explorer
+menus and Chrome/Edge native hosts. Load the browser extension separately.
+Quit the tray app, terminals and browsers before installation or upgrade.
+Back up your token map first. User data is retained after uninstall.
