@@ -69,8 +69,9 @@ def main() -> None:
             "PII_GUARD_OCR_ENGINE": "local",
             "PII_GUARD_AUDIT": "0",
         }
-        first, second = [_page(*case, font) for case in cases]
         for suffix in (".png", ".pdf", ".tiff"):
+            # Pillow retains PDF encoder settings on appended images. Render fresh pages per format.
+            first, second = [_page(*case, font) for case in cases]
             source = root / f"한글 시험{suffix}"
             if suffix == ".png":
                 first.save(source)
