@@ -49,7 +49,8 @@ def build_exe() -> None:
         "--collect-all", "spacy",
         "--copy-metadata", "pii-guard",
         # 쓰지 않는 큰 묶음은 뺀다
-        "--exclude-module", "tkinter",
+        "--hidden-import", "pystray._win32",
+        "--hidden-import", "PIL._tkinter_finder",
         "--exclude-module", "matplotlib",
         "--exclude-module", "IPython",
         "--exclude-module", "pytest",

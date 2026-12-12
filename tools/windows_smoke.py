@@ -13,10 +13,12 @@ if (sys.platform != "win32" or os.getenv("GITHUB_ACTIONS") != "true"
 import winreg
 
 from pii_guard import clipboard, setup
+from pii_guard.shell import MENU_KEYS
 
 bundle = Path("dist/pii-guard/pii-guard.exe").resolve()
 installed = setup.target_dir() / bundle.name
 managed = setup.managed_settings_path()
+shell_key = MENU_KEYS[0] + r"\PIIGuard.mask\command"
 assert not installed.parent.exists() and not managed.exists()
 assert not (Path(os.environ["ProgramData"]) / "pii-guard").exists()
 
@@ -49,6 +51,8 @@ with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as temp:
         assert managed.is_file()
         check_registration(True)
         run("doctor")
+        assert str(installed) in winreg.QueryValue(winreg.HKEY_LOCAL_MACHINE, shell_key)
+        run("desktop", "--self-test")
         assert not (home / "tokenmap.bin").exists()
         phone = "010-1234-5678"
         text = f"반납 안내 연락처 {phone}"
@@ -77,5 +81,11 @@ with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as temp:
         run("setup", "--uninstall")
         check_registration(False)
         assert not managed.exists()
+        try:
+            winreg.QueryValue(winreg.HKEY_LOCAL_MACHINE, shell_key)
+        except FileNotFoundError:
+            pass
+        else:
+            raise AssertionError("Explorer registration remains after uninstall")
     assert token_map.is_file()
     print("Verified installation, doctor, file and clipboard round trips, HWPX and unregistration.")

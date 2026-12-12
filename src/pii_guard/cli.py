@@ -22,6 +22,7 @@ from datetime import datetime
 from pathlib import Path
 
 from pii_guard import audit
+from pii_guard.batch import available, expand
 from pii_guard.files import RESTORABLE, SUPPORTED, FileReport, mask_file, masked_name, read_names, restore_file
 from pii_guard.masking import RestoreStats, mask_text, restore_text, text_chunks
 from pii_guard.roster import Roster
@@ -198,7 +199,11 @@ def cmd_mask(args) -> int:
 
 def _mask_files(args, analyzer, tokens: TokenMap) -> int:
     failed = 0
-    for src in map(Path, args.files):
+    sources = expand(args.files, out=args.out)
+    if not sources:
+        print("가명 처리할 파일이 없습니다.", file=sys.stderr)
+        return 1
+    for src in sources:
         if not src.is_file() or src.suffix.lower() not in SUPPORTED:
             print(f"건너뜀: {src} (없는 파일이거나 지원하지 않는 형식)", file=sys.stderr)
             failed += 1
@@ -206,7 +211,7 @@ def _mask_files(args, analyzer, tokens: TokenMap) -> int:
         out_dir = Path(args.out) if args.out else src.parent
         out_dir.mkdir(parents=True, exist_ok=True)
         stem, _ = mask_text(analyzer, src.stem, tokens)  # 파일 이름의 개인정보도 바꾼다
-        dst = out_dir / masked_name(src, stem)
+        dst = available(out_dir / masked_name(src, stem), report=True)
         try:
             report = mask_file(src, dst, analyzer, tokens)
         except Exception as exc:  # noqa: BLE001 - 한 파일이 실패해도 나머지는 계속
@@ -224,7 +229,11 @@ def _mask_files(args, analyzer, tokens: TokenMap) -> int:
 def cmd_restore(args) -> int:
     tokens = TokenMap.load(allow_legacy=args.allow_legacy)
     failed = 0
-    for src in map(Path, args.files):
+    sources = expand(args.files, restore=True, out=args.out)
+    if not sources:
+        print("복원할 .masked 파일이 없습니다.", file=sys.stderr)
+        return 1
+    for src in sources:
         if not src.is_file() or src.suffix.lower() not in RESTORABLE:
             print(f"건너뜀: {src} (없는 파일이거나 복원할 수 없는 형식. 한글·PDF는 가명본 .md를 복원)", file=sys.stderr)
             failed += 1
@@ -237,7 +246,7 @@ def cmd_restore(args) -> int:
             print("복원한 파일 이름에 경로 문자가 있어 중단했습니다.", file=sys.stderr)
             failed += 1
             continue
-        dst = out_dir / f"{stem}.restored{src.suffix}"
+        dst = available(out_dir / f"{stem}.restored{src.suffix}", hwpx=args.hwpx)
         stats = restore_file(src, dst, tokens)
         stats.unknown.extend(path_stats.unknown)
         audit.record("명령", "파일 복원", "실명 복원", counts={"토큰": stats.restored}, target=src.name)
@@ -459,6 +468,28 @@ def cmd_native_install(args) -> int:
     return 0
 
 
+def cmd_desktop(args) -> int:
+    from pii_guard import desktop
+
+    if args.self_test:
+        return desktop.self_test()
+    if sys.platform == "win32" and getattr(sys, "frozen", False):
+        import ctypes
+        # 기존 PowerShell에서 시작한 경우 사용자의 창을 숨기지 않는다.
+        processes = (ctypes.c_ulong * 2)()
+        if ctypes.windll.kernel32.GetConsoleProcessList(processes, 2) == 1:
+            sys.stdout = open(os.devnull, "w", encoding="utf-8")
+            sys.stderr = open(os.devnull, "w", encoding="utf-8")
+            ctypes.windll.kernel32.FreeConsole()
+    return desktop.main(hidden=args.hidden)
+
+
+def cmd_explorer(args) -> int:
+    from pii_guard.shell import execute
+
+    return execute(args.operation, args.path)
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["native"]:
@@ -475,6 +506,16 @@ def main(argv: list[str] | None = None) -> int:
 
     parser = argparse.ArgumentParser(prog="pii-guard", description="개인정보를 PC에서 가명 토큰으로 바꾸고 복원한다")
     sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("desktop", help="Windows 트레이와 파일 검토 창")
+    p.add_argument("--self-test", action="store_true")
+    p.add_argument("--hidden", action="store_true")
+    p.set_defaults(func=cmd_desktop)
+
+    p = sub.add_parser("explorer", help="탐색기에서 선택한 파일이나 폴더 처리")
+    p.add_argument("operation", choices=("mask", "restore"))
+    p.add_argument("path")
+    p.set_defaults(func=cmd_explorer)
 
     p = sub.add_parser("mask", help="파일의 개인정보를 토큰으로 바꾼다")
     p.add_argument("files", nargs="+")

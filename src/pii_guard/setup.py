@@ -272,6 +272,9 @@ def install() -> int:
         return 1
     ids = [DEFAULT_EXTENSION_ID, settings["chrome_확장_ID"], settings["edge_확장_ID"]]
     register_native(dst, ids)
+    if getattr(sys, "frozen", False):
+        from pii_guard.shell import register
+        register(_hive(), exe)
     print("3/5 브라우저 연결 등록 (Chrome·Edge, 이 PC 모든 사용자)")
     rosters = [r for r in settings["명부"] if r]
     write_machine_config(rosters)
@@ -301,6 +304,9 @@ def uninstall() -> int:
         return 1
     print("1/4 Claude Code 훅 설정에서 pii-guard를 뺌")
     register_native(dst, [], uninstall=True)
+    if getattr(sys, "frozen", False):
+        from pii_guard.shell import register
+        register(_hive(), exe, uninstall=True)
     print("2/4 브라우저 연결 해제")
     write_machine_config([], uninstall=True)
     print("3/4 공용 명부 설정 삭제")
