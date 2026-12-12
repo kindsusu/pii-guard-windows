@@ -3,7 +3,7 @@
 (() => {
   const PREFIX = "(?:이름|사번|주민번호|외국인번호|전화|이메일|계좌|카드|차량번호|차대번호|면허번호|여권번호|사업자번호|주소|법인명|생년월일|건강보험번호|IP주소|기기번호|학번|민감정보|정보)";
   const TOKEN = new RegExp(String.raw`(?:\[\s*${PREFIX}\s*_\s*[A-Z]{12}\s*_\s*\d{4,}\s*\]|(?<![\[\p{L}\p{N}_])${PREFIX}\s*_\s*[A-Z]{12}\s*_\s*\d{4,}(?![\d\]]))`, "u");
-  const LEGACY_TOKEN = new RegExp(String.raw`(?:\[\s*${PREFIX}\s*_\s*\d{4,}\s*\]|(?<![\[\p{L}\p{N}_])${PREFIX}\s*_\s*\d{4,}(?![\d\]]))`, "u");
+  const LEGACY_TOKEN = new RegExp(String.raw`(?:\[\s*${PREFIX}\s*_\s*\d{4,}\s*\]|(?<![\[\p{L}\p{N}_])${PREFIX}_\d{4,}(?![\d\]]))`, "u");
   const PREVIEW_LIMIT = 4000;
   const UNSCANNABLE = /\.(xls|xlsm|doc|ppt|png|jpe?g|gif|bmp|webp|tiff?|heic|zip|7z|egg|alz)$/i;
   const MAX_BYTES = 5 * 1024 * 1024;
@@ -18,6 +18,7 @@
   let replaying = false; // 우리가 다시 일으킨 이벤트는 그냥 통과
   let pending = null;
   const ours = new WeakSet(); // 확인을 마친 가명 파일
+  const intercepted = new WeakSet(); // 파일 선택기가 이어서 보내는 change 이벤트를 막는다
 
   // ── pii-guard 호출 ──
   function call(payload) {
@@ -229,6 +230,7 @@
     } catch {
       notify("pii-guard 처리를 완료하지 못했습니다. 다시 시도하십시오.", "warn");
     } finally {
+      if (closeReview) closeReview(false);
       pending = null;
     }
   }
@@ -252,12 +254,7 @@
 
   window.addEventListener("input", (e) => {
     if (replaying) return;
-    if (e.target instanceof HTMLInputElement && e.target.type === "file" && e.target.files.length &&
-        ![...e.target.files].every((file) => ours.has(file))) {
-      e.stopImmediatePropagation(); // 이어지는 change에서 읽고 입력창의 원본 파일을 비운다
-      if (pending && pending.target === e.target) cancelPending();
-      return;
-    }
+    if (handleFileInput(e)) return;
     if (pending && pending.editor && (pending.editor === e.target || pending.editor.contains(e.target))) {
       cancelPending();
     }
@@ -484,18 +481,31 @@
     }, composer());
   }, true);
 
-  window.addEventListener("change", (e) => {
+  function handleFileInput(e) {
     const input = e.target;
-    if (replaying || !(input instanceof HTMLInputElement) || input.type !== "file" || !input.files.length) return;
+    if (!(input instanceof HTMLInputElement) || input.type !== "file") return false;
     const files = [...input.files];
-    if (files.every((f) => ours.has(f))) return;
+    if (!files.length) {
+      if (e.type !== "change" || !intercepted.delete(input)) return false;
+      e.stopImmediatePropagation();
+      return true;
+    }
+    if (files.every((f) => ours.has(f))) return false;
     e.stopImmediatePropagation();
-    input.value = ""; // 승인 없이 원본이 파일 선택창에 남지 않게 한다
+    input.value = ""; // 첫 이벤트에서 원본 파일을 선택창에서 지운다
+    if (e.type === "input") intercepted.add(input);
+    else intercepted.delete(input);
+    if (pending && pending.target === input) cancelPending();
     guardFiles(input, files, (dt) => {
       input.files = dt.files;
       replay(input, new Event("input", { bubbles: true }));
       replay(input, new Event("change", { bubbles: true }));
     }, composer());
+    return true;
+  }
+
+  window.addEventListener("change", (e) => {
+    if (!replaying) handleFileInput(e);
   }, true);
 
   // ── 명시적 실명 보기·복사 ──
