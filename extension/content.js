@@ -34,6 +34,19 @@
     });
   }
 
+  function inspectorReady() {
+    let ready = false;
+    const receive = () => { ready = true; };
+    document.addEventListener("pii-guard:ready", receive);
+    try {
+      document.dispatchEvent(new CustomEvent("pii-guard:probe"));
+    } finally {
+      document.removeEventListener("pii-guard:ready", receive);
+    }
+    if (!ready) notify("요청 검사기가 응답하지 않아 중단했습니다. 확장과 탭을 다시 여세요.", "warn");
+    return ready;
+  }
+
   // ── 알림과 검토 ──
   let ui = null;
   let closeReview = null;
@@ -65,7 +78,8 @@
       <div class="bar">
         <div class="notes" aria-live="polite"></div>
         <div class="diagnosis note" role="status" hidden></div>
-        <div class="tool"><span class="dot" aria-hidden="true"></span><span class="state" role="status">pii-guard 연결 확인 중</span><button type="button" class="refresh">새로고침</button><button type="button" class="diagnose">연동 점검</button><button type="button" class="view">실명 보기</button><button type="button" class="copy">실명 복사</button></div>
+        <div class="reply note" role="status" hidden></div>
+        <div class="tool"><span class="dot" aria-hidden="true"></span><span class="state" role="status">pii-guard 연결 확인 중</span><button type="button" class="refresh">새로고침</button><button type="button" class="diagnose">연동 점검</button><button type="button" class="inspect">답변 검사</button><button type="button" class="view">실명 보기</button><button type="button" class="copy">실명 복사</button></div>
       </div>
       <dialog aria-labelledby="review-title" aria-describedby="review-info">
         <h2 id="review-title"></h2>
@@ -76,6 +90,7 @@
     (document.body || document.documentElement).appendChild(hostEl);
     ui = {
       notes: root.querySelector(".notes"),
+      reply: root.querySelector(".reply"),
       dot: root.querySelector(".dot"),
       state: root.querySelector(".state"),
       dialog: root.querySelector("dialog"),
@@ -87,6 +102,14 @@
     };
     root.querySelector(".refresh").addEventListener("click", (e) => {
       if (e.isTrusted) status();
+    });
+    const inspect = root.querySelector(".inspect");
+    inspect.addEventListener("mousedown", e => e.preventDefault());
+    inspect.addEventListener("click", e => {
+      if (e.isTrusted) {
+        clearTimeout(replyTimer);
+        inspectReply(true);
+      }
     });
     const diagnose = root.querySelector(".diagnose");
     const result = root.querySelector(".diagnosis");
@@ -132,7 +155,7 @@
     return ui;
   }
 
-  function review({ title, info, approve, entries, onAccept, seconds }) {
+  function review({ title, info, approve, entries, seconds }) {
     const u = panel();
     u.title.textContent = title;
     u.info.textContent = info;
@@ -165,7 +188,6 @@
         u.previews.replaceChildren();
         u.info.textContent = "";
         resolve(accepted);
-        if (accepted && onAccept) onAccept(); // 현재 사용자 입력 이벤트에서 클립보드에 쓴다
       };
       u.approve.addEventListener("click", accept);
       u.dialog.showModal();
@@ -299,14 +321,21 @@
   // ── 보내기 ──
   function guardSend(ed, resend) {
     return runAction(ed, async (action) => {
+      if (!inspectorReady()) return;
       const text = action.text;
       if (!text.trim()) {
+        const checked = await call({op: "check", text: ""});
+        if (!requireCurrent(action) || !inspectorReady()) return;
+        if (checked.ok !== true || checked.total !== 0) {
+          showError(checked);
+          return;
+        }
         resend();
         return;
       }
       const res = await call({ op: "mask_text", text });
       if (!requireCurrent(action)) return;
-      if (!res.ok || typeof res.text !== "string") {
+      if (res.ok !== true || typeof res.strict !== "boolean" || typeof res.text !== "string" || !res.text) {
         showError(res);
         return;
       }
@@ -323,12 +352,8 @@
         });
         if (!accepted || !requireCurrent(action)) return;
       }
-      if (res.text === text) {
-        resend();
-        return;
-      }
       const edited = res.text;
-      insertText(ed, edited, true);
+      if (edited !== text) insertText(ed, edited, true);
       action.text = textOf(ed);
       // 편집기가 가명본을 그대로 넣었는지 확인한다. 페이지는 실제 전송 요청도 검사한다.
       if (action.text.replace(/\r\n/g, "\n") !== edited.replace(/\r\n/g, "\n")) {
@@ -337,10 +362,12 @@
       }
       const check = await call({ op: "check", text: action.text });
       if (!requireCurrent(action)) return;
-      if (!check.ok || check.total !== 0) {
+      if (!inspectorReady()) return;
+      if (check.ok !== true || check.total !== 0 || check.strict !== res.strict) {
         showError(check.ok ? { error: "보내기 전 검사에서 개인정보로 보이는 내용이 남았습니다." } : check);
         return;
       }
+      rememberReviewed(action.text);
       resend();
     }, ed);
   }
@@ -368,7 +395,14 @@
     const button = e.target.closest && e.target.closest("button");
     if (!isSendButton(button)) return;
     const ed = composer();
-    if (!ed) return;
+    if (!ed) {
+      if (/send-button|composer-submit/i.test(button.getAttribute("data-testid") || "")) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        notify("입력창을 찾지 못해 전송을 중단했습니다.", "warn");
+      }
+      return;
+    }
     e.preventDefault();
     e.stopImmediatePropagation();
     guardSend(ed, () => {
@@ -419,7 +453,7 @@
     runAction(ed, async (action) => {
       const res = await call({ op: "mask_text", text });
       if (!requireCurrent(action)) return;
-      if (!res.ok || typeof res.text !== "string") {
+      if (res.ok !== true || typeof res.strict !== "boolean" || typeof res.text !== "string" || !res.text) {
         showError(res);
         return;
       }
@@ -465,6 +499,11 @@
   function resetApprovals() {
     clearTimeout(approvalTimer);
     approvals.clear();
+    approved.clear();
+    clearTimeout(tokenExpiry);
+    ++replyRevision;
+    clearTimeout(replyTimer);
+    if (ui) replyStatus("");
     approvalPage = location.href;
   }
 
@@ -557,6 +596,7 @@
 
   function guardFiles(target, files, attach, editor) {
     return runAction(target, async (action) => {
+      if (!inspectorReady()) return;
       if (files.length > MAX_FILE_COUNT) {
         notify("파일은 한 번에 최대 16개까지 검토할 수 있습니다.", "warn");
         return;
@@ -575,7 +615,15 @@
         ours.add(entry.file);
         dt.items.add(entry.file);
       }
+      if (!inspectorReady()) return;
+      const checked = await call({ op: "check", text: "", fileCount: entries.length });
+      if (!requireCurrent(action) || !inspectorReady()) return;
+      if (checked.ok !== true || checked.total !== 0 || checked.strict !== false) {
+        showError({error: "보호 설정이나 검사 결과를 확인할 수 없어 첨부를 중단했습니다."});
+        return;
+      }
       approveFiles(entries);
+      for (const entry of entries) rememberReviewed(entry.text);
       attach(dt);
     }, editor);
   }
@@ -619,51 +667,198 @@
     if (!replaying) handleFileInput(e);
   }, true);
 
+  // 승인한 토큰만 잠시 보관한다. 원문이나 복원된 값은 보관하지 않는다.
+  const approved = new Map();
+  const MAX_REPLY = 64000;
+  const APPROVED_MS = 30 * 60 * 1000;
+  const canonicalTokens = (text) => text.match(new RegExp("\\[" + PREFIX + "_[A-Z]{12}_\\d{4,}\\]", "gu")) || [];
+  let tokenExpiry;
+  function expireTokens() {
+    clearTimeout(tokenExpiry);
+    const now = Date.now();
+    let next = Infinity;
+    for (const [token, expiry] of approved) {
+      if (expiry <= now || expiry - now > APPROVED_MS) approved.delete(token);
+      else next = Math.min(next, expiry);
+    }
+    if (next < Infinity) tokenExpiry = setTimeout(expireTokens, next - now);
+  }
+
+  function rememberReviewed(text) {
+    discardExpiredApprovals();
+    const expires = Date.now() + APPROVED_MS;
+    for (const token of canonicalTokens(text.slice(0, PREVIEW_LIMIT))) {
+      approved.delete(token);
+      approved.set(token, expires);
+      if (approved.size > 2048) approved.delete(approved.keys().next().value);
+    }
+    expireTokens();
+  }
+
+  function approvedFor(text) {
+    discardExpiredApprovals();
+    expireTokens();
+    const requested = [...new Set(canonicalTokens(text))];
+    return requested.length && requested.every(token => approved.has(token)) ? requested : null;
+  }
+
+  function selectionHasLink() {
+    const sel = window.getSelection();
+    if (!sel?.rangeCount) return false;
+    const selector = "a, img, iframe, video, audio, object, embed, [role=link]";
+    for (let i = 0; i < sel.rangeCount; i++) {
+      const range = sel.getRangeAt(i);
+      const parent = range.commonAncestorContainer;
+      const el = parent.nodeType === 1 ? parent : parent.parentElement;
+      if (!el || el.closest(selector)) return true;
+      for (const child of el.querySelectorAll(selector)) if (range.intersectsNode(child)) return true;
+    }
+    return false;
+  }
+
+  const replySelector = {
+    "chatgpt.com": '[data-message-author-role="assistant"]',
+    "claude.ai": '.font-claude-response, [data-testid="assistant-message"]',
+    "gemini.google.com": 'model-response',
+  }[location.hostname];
+
+  let replyRevision = 0;
+  let replyTimer;
+  function latestReply() {
+    if (!replySelector) return null;
+    const items = document.querySelectorAll(replySelector);
+    return items[items.length - 1] || null;
+  }
+
+  function replyStatus(message, warn = false) {
+    const el = panel().reply;
+    el.className = "reply note" + (warn ? " warn" : "");
+    el.hidden = !message;
+    el.textContent = message;
+  }
+
+  function validReply(res) {
+    return res.ok === true && typeof res.unsafe === "boolean" && typeof res.strict === "boolean" &&
+      [res.total, res.tokens, res.unknown].every(n => Number.isSafeInteger(n) && n >= 0);
+  }
+
+  async function inspectReply(manual) {
+    const revision = ++replyRevision;
+    const url = location.href;
+    const selection = manual ? String(window.getSelection() || "") : "";
+    const node = selection ? null : latestReply();
+    const text = selection || node?.innerText || "";
+    if (!text.trim()) {
+      replyStatus(manual ? "답변을 찾지 못했습니다. 검사할 글을 선택하세요." : "", true);
+      return;
+    }
+    if (text.length > MAX_REPLY) {
+      replyStatus("답변이 깁니다. 64,000자 이하로 나눠 선택해 검사하세요.", true);
+      return;
+    }
+    const linked = selection ? selectionHasLink() : Boolean(node.querySelector("a, img, iframe, [role=link]"));
+    replyStatus("답변 검사 중");
+    const res = await call({ op: "inspect_reply", text });
+    if (revision !== replyRevision || document.hidden) return;
+    if (url !== location.href || (selection ? String(window.getSelection() || "") !== selection :
+        !node.isConnected || latestReply() !== node || node.innerText !== text)) {
+      replyStatus("답변이 바뀌었습니다. 다시 검사하세요.", true);
+      return;
+    }
+    if (!validReply(res)) {
+      replyStatus("답변 검사 실패 · PC 연결과 보호 설정을 확인하세요.", true);
+      return;
+    }
+    const issues = [];
+    if (res.total) issues.push("보호할 항목 " + res.total + "건");
+    if (res.unsafe || linked) issues.push("링크 또는 서식 주의");
+    if (res.unknown || (res.tokens && !approvedFor(text))) issues.push("미확인 토큰");
+    const subject = selection ? "선택 영역" : "최근 답변";
+    replyStatus(subject + " · " + (issues.join(" · ") || "검출된 보호 항목 없음"), !!issues.length);
+  }
+
+  function observeReplies() {
+    if (!replySelector || !document.body || typeof MutationObserver === "undefined") return;
+    let current;
+    function schedule() {
+      ++replyRevision;
+      clearTimeout(replyTimer);
+      replyStatus("");
+      current = latestReply();
+      if (current && !document.hidden) replyTimer = setTimeout(() => inspectReply(false), 1100);
+    }
+    const observer = new MutationObserver((records) => {
+      if (document.hidden) return;
+      if (records.some(r => current?.contains(r.target) ||
+          [...r.addedNodes, ...r.removedNodes].some(n => n.nodeType === 1 &&
+            (n.matches(replySelector) || n.querySelector(replySelector))))) schedule();
+    });
+    observer.observe(document.body, { subtree: true, childList: true, characterData: true });
+    document.addEventListener("visibilitychange", schedule);
+    schedule();
+  }
+
   // ── 명시적 실명 보기·복사 ──
   function restoreSelection(show) {
     const text = String(window.getSelection() || "");
-    if (LEGACY_TOKEN.test(text)) {
-      notify("이전 형식의 가명 토큰은 브라우저에서 복원할 수 없습니다.", "warn");
+    if (LEGACY_TOKEN.test(text) || text.length > PREVIEW_LIMIT || selectionHasLink()) {
+      notify("링크나 이전 형식 토큰이 없는 4,000자 이하의 일반 글을 선택하세요.", "warn");
       return;
     }
     if (!TOKEN.test(text)) {
       notify("가명 토큰이 든 글을 먼저 선택하십시오.");
       return;
     }
+    const approvedTokens = approvedFor(text);
+    if (!approvedTokens) {
+      notify("이 탭에서 최근 승인한 토큰만 복원할 수 있습니다. 이전 작업은 PC에서 수동 복원하세요.", "warn");
+      return;
+    }
     runAction(panel().state, async (action) => {
-      const res = await call({ op: "restore_text", text });
-      if (!requireCurrent(action)) return;
-      if (!res.ok) {
-        showError(res);
+      const unchanged = () => requireCurrent(action) && !document.hidden && approvedFor(text) &&
+        String(window.getSelection() || "") === text && !selectionHasLink();
+      const report = await call({ op: "inspect_reply", text });
+      if (!unchanged() || !validReply(report) || report.total || report.unknown || report.unsafe ||
+          report.tokens !== canonicalTokens(text).length) {
+        notify("답변 검사를 통과하지 못했습니다. 토큰과 주변 글을 확인하세요.", "warn");
         return;
       }
-      if (res.unknown !== 0 || !res.restored || typeof res.text !== "string") {
-        notify("이 매핑표로 복원할 수 없는 토큰이 있습니다.", "warn");
+      if (!show && report.strict) {
+        notify("엄격 보호 중에는 실명 보기만 가능합니다.", "warn");
         return;
       }
-      const restored = res.text;
+      if (!show) {
+        const accepted = await review({
+          title: "실명으로 복사",
+          info: "토큰 " + report.tokens + "개를 복원합니다. 클립보드 기록과 동기화에 실명이 남을 수 있습니다.",
+          approve: "실명 복사",
+          entries: [{ text }],
+          seconds: 30,
+        });
+        if (!accepted || !requireCurrent(action) || document.hidden || !approvedFor(text)) return;
+      }
+      const res = await call({ op: "restore_text", text, purpose: show ? "view" : "copy", approvedTokens });
+      if (!(show ? unchanged() : requireCurrent(action) && !document.hidden && approvedFor(text)) ||
+          res.ok !== true || res.strict !== report.strict || res.unknown !== 0 || res.restored !== report.tokens ||
+          typeof res.text !== "string" || !res.text || res.text.length > PREVIEW_LIMIT) {
+        notify("복원할 수 없습니다. 선택한 글과 보호 설정을 확인하세요.", "warn");
+        return;
+      }
       if (show) {
         await review({
           title: "실명 보기",
           info: "이 내용은 20초 뒤 자동으로 닫힙니다.",
-          entries: [{ real: true, text: restored }],
+          entries: [{ real: true, text: res.text }],
           seconds: 20,
         });
         return;
       }
-      await review({
-        title: "실명으로 복사",
-        info: `토큰 ${res.restored}개를 복원해 클립보드에 넣습니다. 붙여넣는 곳에서 실명이 보입니다.`,
-        approve: "실명 복사",
-        entries: [],
-        onAccept: () => {
-          if (!requireCurrent(action)) return;
-          Promise.resolve().then(() => navigator.clipboard.writeText(restored)).then(
-            () => notify("실명으로 복사했습니다.", "ok"),
-            () => notify("실명으로 복사하지 못했습니다. 브라우저 클립보드 권한을 확인하십시오.", "warn"),
-          );
-        },
-      });
+      try {
+        await navigator.clipboard.writeText(res.text);
+        notify("실명으로 복사했습니다.", "ok");
+      } catch {
+        notify("실명으로 복사하지 못했습니다. 브라우저 클립보드 권한을 확인하십시오.", "warn");
+      }
     });
   }
 
@@ -753,7 +948,7 @@
   });
   window.addEventListener("focus", status);
   window.addEventListener("blur", () => {
-    if (pending && panel().dialog.open && panel().title.textContent === "실명 보기") cancelPending();
+    if (pending && panel().dialog.open && panel().title.textContent.startsWith("실명")) cancelPending();
   });
   window.addEventListener("online", status);
   for (const event of ["pagehide", "popstate", "hashchange"]) window.addEventListener(event, resetApprovals);
@@ -763,6 +958,10 @@
   setInterval(() => {
     if (!document.hidden) status();
   }, 30000);
-  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", status, { once: true });
-  else status();
+  function start() {
+    status();
+    observeReplies();
+  }
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start, { once: true });
+  else start();
 })();

@@ -28,10 +28,10 @@ function Confirm-InstalledVersion([string]$Expected) {
     & $python tools\verify_published_update.py --check-installed $Expected
     if ($LASTEXITCODE) { throw "Unexpected installed version" }
 }
-$old = Join-Path $env:RUNNER_TEMP 'PII-Guard-Setup-1.8.0.exe'
+$old = Join-Path $env:RUNNER_TEMP 'PII-Guard-Setup-1.9.0.exe'
 if ($env:CHECK_PREVIOUS_RELEASE -eq 'true') {
-    Invoke-WebRequest -Uri 'https://github.com/kindsusu/pii-guard-windows/releases/download/v1.8.0/PII-Guard-Setup-1.8.0.exe' -OutFile $old
-    if ((Get-FileHash $old).Hash -ne '027bcce1017ee3b2dd0046801e15dca5fe2566e9e0f8f31756e177527792c079') {
+    Invoke-WebRequest -Uri 'https://github.com/kindsusu/pii-guard-windows/releases/download/v1.9.0/PII-Guard-Setup-1.9.0.exe' -OutFile $old
+    if ((Get-FileHash $old).Hash -ne 'b010fbe7d332af709a6244cd1b01d26b7ec5aa67aa569c9f027ef0f01cafc057') {
         throw "Previous installer digest mismatch"
     }
 }
@@ -68,7 +68,11 @@ if ((Test-Path $exe) -or (Test-Path $managed) -or (Get-FileHash $map).Hash -ne $
 if ($env:CHECK_PREVIOUS_RELEASE -eq 'true') {
     $env:PII_GUARD_HOME = Join-Path $env:RUNNER_TEMP 'previous-installer-profile'
     Invoke-Installer $old
-    Confirm-InstalledVersion '1.8.0'
+    Confirm-InstalledVersion '1.9.0'
+    & $exe config --strict-protection on
+    if ($LASTEXITCODE) { throw "Could not enable strict protection" }
+    $policy = Join-Path $env:PII_GUARD_HOME 'protection.bin'
+    $policyHash = (Get-FileHash $policy).Hash
     $previousInput = Join-Path $env:RUNNER_TEMP 'previous.txt'
     '010-3344-5566' | Set-Content -Path $previousInput -Encoding utf8
     & $exe mask $previousInput
@@ -80,10 +84,13 @@ if ($env:CHECK_PREVIOUS_RELEASE -eq 'true') {
     if ((Get-FileHash (Join-Path $env:RUNNER_TEMP 'previous.restored.txt')).Hash -ne (Get-FileHash $previousInput).Hash) {
         throw "Previous installer upgrade round trip changed"
     }
+    & $exe config
+    if ($LASTEXITCODE -or (Get-FileHash $policy).Hash -ne $policyHash) { throw "Protection settings changed during upgrade" }
+    Write-Host "Verified existing encrypted protection settings after upgrade."
     & $exe log --verify
     if ($LASTEXITCODE) { throw "Audit verification after upgrade failed" }
     Invoke-Installer (Join-Path $folder 'unins000.exe')
-    Write-Host "Verified upgrade from published 1.8.0 installer to $version including original token restoration."
+    Write-Host "Verified upgrade from published 1.9.0 installer to $version including original token restoration."
 }
 Write-Host "Installer verification complete. Install, reinstall, restore, uninstall, retained map."
 (Get-FileHash $file -Algorithm SHA256).Hash

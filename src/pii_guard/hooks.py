@@ -91,7 +91,7 @@ class Guard:
         if self._config is None:
             from pii_guard.cli import load_config
 
-            self._config = load_config()
+            self._config = load_config(fail_closed=True)
         return self._config
 
     @property

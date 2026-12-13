@@ -1,0 +1,270 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import vm from "node:vm";
+
+const source = fs.readFileSync(process.argv[2], "utf8");
+const pieceSize = 700_000;
+const success = (fields = {}) => ({ protocol: 195, ok: true, ...fields });
+
+function encode(value) {
+  // Python 호스트의 ensure_ascii=True와 같은 형식으로 응답을 만든다.
+  const ascii = JSON.stringify(value).replace(/[^\x00-\x7f]/g, char =>
+    "\\u" + char.charCodeAt(0).toString(16).padStart(4, "0"));
+  return Buffer.from(ascii, "ascii").toString("base64");
+}
+
+function frames(id, value) {
+  const encoded = encode(value);
+  const messages = [];
+  for (let offset = 0; offset < encoded.length; offset += pieceSize) {
+    messages.push({
+      id,
+      seq: messages.length,
+      last: offset + pieceSize >= encoded.length,
+      piece: encoded.slice(offset, offset + pieceSize),
+    });
+  }
+  return messages;
+}
+
+function fixture() {
+  let handleMessage;
+  let now = 0;
+  let nextTimer = 0;
+  let runtimeError;
+  let failConnect = false;
+  const ports = [];
+  const timers = new Map();
+
+  function connectNative(name) {
+    assert.equal(name, "pii_guard.native");
+    if (failConnect) throw new Error("synthetic connect failure");
+    let receive;
+    let disconnect;
+    const port = {
+      requests: [],
+      onMessage: { addListener(fn) { receive = fn; } },
+      onDisconnect: { addListener(fn) { disconnect = fn; } },
+      emit(frame) { receive(frame); },
+      emitResponse(id, value) {
+        for (const frame of frames(id, value)) receive(frame);
+      },
+      postMessage(request) { this.requests.push(request); },
+      disconnect() {
+        this.closed = true;
+        runtimeError = { message: "synthetic OS path" };
+        disconnect();
+        runtimeError = undefined;
+      },
+    };
+    ports.push(port);
+    return port;
+  }
+
+  vm.runInNewContext(source, {
+    atob,
+    chrome: {
+      runtime: {
+        connectNative,
+        get lastError() { return runtimeError; },
+        onMessage: { addListener(fn) { handleMessage = fn; } },
+      },
+    },
+    setTimeout(fn, delay) {
+      timers.set(++nextTimer, { fn, deadline: now + delay });
+      return nextTimer;
+    },
+    clearTimeout(id) { timers.delete(id); },
+  });
+
+  function request(op, fields = {}) {
+    let resolve;
+    const response = new Promise(done => { resolve = done; });
+    const result = handleMessage({ type: "pii-guard", payload: { op, ...fields } }, {}, resolve);
+    assert.equal(result, true);
+    return response;
+  }
+
+  function advance(ms) {
+    now += ms;
+    for (const [id, timer] of timers) {
+      if (timer.deadline <= now) {
+        timers.delete(id);
+        timer.fn();
+      }
+    }
+  }
+
+  return {
+    request, advance,
+    get port() { return ports.at(-1); },
+    get lastRequest() { return ports.at(-1).requests.at(-1); },
+    get timerCount() { return timers.size; },
+    set failConnect(value) { failConnect = value; },
+  };
+}
+
+async function nativeResponses() {
+  const f = fixture();
+  const cases = {
+    ping: { version: "1.9.5", roster: "ok", count: 0, strict: false },
+    diagnose: { detected: true },
+    check: { total: 0, counts: {}, strict: false },
+    mask_text: { text: "가명된 상담 확인 ✅", total: 1, counts: { 이름: 1 }, strict: false },
+    inspect_reply: { total: 0, counts: {}, strict: false, tokens: 1, unknown: 0, unsafe: false },
+    note: {},
+    restore_text: { text: "합성 이름", restored: 1, unknown: 0, strict: false },
+  };
+  for (const [op, fields] of Object.entries(cases)) {
+    const response = f.request(op);
+    f.port.emitResponse(f.lastRequest.id, success(fields));
+    assert.deepEqual(JSON.parse(JSON.stringify(await response)), success(fields));
+  }
+  assert.equal(f.timerCount, 0);
+}
+
+async function fullSizeKoreanAttachment() {
+  const f = fixture();
+  const data = Buffer.alloc(5 * 1024 * 1024, 65).toString("base64");
+  const name = "합성문서.masked.txt";
+  const preview = "가명문서 😀".repeat(1000); // 8,000 Unicode 코드 포인트와 Python의 ASCII escape
+  const response = f.request("mask_file", { data, name, id: 999 });
+  assert.notEqual(f.lastRequest.id, 999);
+  const fragments = frames(f.lastRequest.id, success({
+    name, data, preview, mime: "text/plain", truncated: false, counts: {},
+  }));
+  assert.ok(fragments.length > 1);
+  for (const fragment of fragments) f.port.emit(fragment);
+  const resolved = await response;
+  assert.ok(resolved.ok);
+  assert.equal(resolved.name, name);
+  assert.equal(resolved.preview, preview);
+  assert.equal(resolved.data, data);
+  assert.equal(f.timerCount, 0);
+}
+
+async function duplicateOrMissingSequences() {
+  const f = fixture();
+  for (const mode of ["duplicate", "gap", "non-final-short"]) {
+    const response = f.request("mask_text");
+    const first = { id: f.lastRequest.id, seq: 0, last: false, piece: "A".repeat(pieceSize) };
+    if (mode === "non-final-short") {
+      f.port.emit({ ...first, piece: "AAAA" });
+    } else {
+      f.port.emit(first);
+      f.port.emit({ ...first, seq: mode === "gap" ? 2 : 0 });
+    }
+    assert.equal((await response).ok, false, mode);
+  }
+  assert.equal(f.timerCount, 0);
+}
+
+async function invalidFramesAndPayloads() {
+  const f = fixture();
+  for (const fields of [
+    { piece: "A".repeat(pieceSize + 4) },
+    { piece: "AA?=" },
+    { piece: "" },
+    { piece: "=AAA" },
+    { piece: "AAAAA" },
+    { piece: "AAAA" },
+    { seq: "0" },
+    { last: "true" },
+  ]) {
+    const response = f.request("check");
+    f.port.emit({ id: f.lastRequest.id, seq: 0, last: true, piece: "e30=", ...fields });
+    assert.equal((await response).ok, false, JSON.stringify(Object.keys(fields)));
+  }
+  for (const payload of [null, [], success({ total: -1, counts: {} }), success({ total: 0 }),
+    { protocol: 195, ok: "true", total: 0 }, success({ total: 0, counts: [], strict: false }),
+    success({ total: 0, counts: { 이름: 1 }, strict: false }), success({ total: 0, counts: {} })]) {
+    const response = f.request("check");
+    f.port.emitResponse(f.lastRequest.id, payload);
+    assert.equal((await response).ok, false);
+  }
+
+  const oversized = f.request("check");
+  const id = f.lastRequest.id;
+  for (const frame of frames(id, success({ total: 0, counts: {}, strict: false, padding: "A".repeat(900_000) }))) f.port.emit(frame);
+  assert.equal((await oversized).ok, false);
+  assert.equal(f.timerCount, 0);
+}
+
+async function versionErrorAndSafeFailure() {
+  const f = fixture();
+  for (const protocol of [undefined, 190, "195"]) {
+    const response = f.request("check");
+    f.port.emitResponse(f.lastRequest.id, { protocol, ok: true, total: 0, counts: {}, strict: false });
+    const rejected = await response;
+    assert.equal(rejected.connection, false);
+    assert.match(rejected.error, /버전/);
+  }
+  const response = f.request("restore_text");
+  const error = "복원할 수 없는 내용입니다.";
+  f.port.emitResponse(f.lastRequest.id, { protocol: 195, ok: false, error, text: "합성 원문" });
+  assert.equal((await response).error, error);
+  assert.equal((await response).text, undefined);
+}
+
+async function currentRequestsOnly() {
+  const f = fixture();
+  const first = f.request("check");
+  const firstId = f.lastRequest.id;
+  const second = f.request("check");
+  const secondId = f.lastRequest.id;
+  assert.notEqual(firstId, secondId);
+  f.port.emitResponse(secondId + 1, success({ total: 99, counts: { 이름: 99 }, strict: false }));
+  f.port.emitResponse(secondId, success({ total: 2, counts: { 이름: 2 }, strict: false }));
+  f.port.emitResponse(secondId, success({ total: 99, counts: { 이름: 99 }, strict: false }));
+  f.port.emitResponse(firstId, success({ total: 1, counts: { 이름: 1 }, strict: false }));
+  assert.equal((await first).total, 1);
+  assert.equal((await second).total, 2);
+  assert.equal(f.timerCount, 0);
+}
+
+async function timeoutDiscardsLateResponse() {
+  const f = fixture();
+  const response = f.request("check");
+  const stalePort = f.port;
+  const staleRequest = f.lastRequest;
+  stalePort.emit({ id: staleRequest.id, seq: 0, last: false, piece: "A".repeat(pieceSize) });
+  f.advance(24_999);
+  assert.equal(f.timerCount, 1);
+  f.advance(1);
+  assert.match((await response).error, /제때 응답/);
+  assert.equal(f.timerCount, 0);
+  assert.equal(stalePort.closed, true);
+
+  const next = f.request("check");
+  const { id } = f.lastRequest;
+  stalePort.emitResponse(id, success({ total: 15, counts: { 이름: 15 }, strict: false }));
+  f.port.emitResponse(staleRequest.id, success({ total: 10, counts: { 이름: 10 }, strict: false }));
+  f.port.emitResponse(id, success({ total: 0, counts: {}, strict: false }));
+  assert.equal((await next).total, 0);
+}
+
+async function disconnectAndQueueLimit() {
+  const f = fixture();
+  const requests = Array.from({ length: 16 }, () => f.request("check"));
+  const overflow = await f.request("check");
+  assert.equal(overflow.ok, false);
+  assert.match(overflow.error, /대기 중인 검사/);
+  assert.equal(f.port.requests.length, 16);
+  f.port.disconnect();
+  for (const result of await Promise.all(requests)) {
+    assert.equal(result.connection, false);
+    assert.equal(result.detail, undefined);
+    assert.ok(!result.error.includes("synthetic OS path"));
+  }
+  assert.equal(f.timerCount, 0);
+  f.failConnect = true;
+  const response = await f.request("check");
+  assert.equal(response.connection, false);
+  assert.equal(f.timerCount, 0);
+  assert.equal((await f.request("constructor")).ok, false);
+}
+
+const tests = [nativeResponses, fullSizeKoreanAttachment, duplicateOrMissingSequences, invalidFramesAndPayloads,
+  versionErrorAndSafeFailure, currentRequestsOnly, timeoutDiscardsLateResponse, disconnectAndQueueLimit];
+for (const test of tests) await test();
+console.log(`${tests.length} native messaging scenarios passed`);

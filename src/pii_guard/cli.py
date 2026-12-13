@@ -41,17 +41,41 @@ def machine_config_path() -> Path:
     return Path(os.environ.get("PROGRAMDATA") or r"C:\ProgramData") / "pii-guard" / "config.json"
 
 
-def load_config() -> dict:
+def load_config(*, fail_closed: bool = False) -> dict:
     config = {"rosters": [], "strict_names": [], "model": "ko_core_news_sm", "use_ner": False}
     machine: dict = {}
     try:
-        if machine_config_path().is_file():
-            machine = json.loads(machine_config_path().read_text(encoding="utf-8"))
+        shared = machine_config_path()
+        if fail_closed or shared.is_file():
+            machine = json.loads(shared.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        if not fail_closed:
+            print(f"경고: PC 공용 설정을 읽지 못함 → {shared}", file=sys.stderr)
     except (OSError, ValueError):
+        if fail_closed:
+            raise
         print(f"경고: PC 공용 설정을 읽지 못함 → {machine_config_path()}", file=sys.stderr)
     path = config_path()
-    if path.exists():
-        config.update(json.loads(path.read_text(encoding="utf-8")))
+    user = {}
+    try:
+        if fail_closed or path.exists():
+            user = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        if not fail_closed:
+            raise
+    if fail_closed:
+        for source in (machine, user):
+            if not isinstance(source, dict):
+                raise ValueError("설정 파일은 JSON 객체여야 합니다.")
+            for key in ("rosters", "strict_names"):
+                values = source.get(key, [])
+                if not isinstance(values, list) or not all(isinstance(value, str) and value for value in values):
+                    raise ValueError("설정 목록이 올바르지 않습니다.")
+        if type(user.get("use_ner", False)) is not bool:
+            raise ValueError("개체명 인식 설정이 올바르지 않습니다.")
+        if not isinstance(user.get("model", config["model"]), str) or not user.get("model", config["model"]):
+            raise ValueError("개체명 모델 설정이 올바르지 않습니다.")
+    config.update(user)
     # 공용 명부·엄격 규칙 이름은 사용자 설정에 더한다(사용자가 지울 수 없음)
     for key in ("rosters", "strict_names"):
         config[key] = list(dict.fromkeys([*machine.get(key, []), *config[key]]))

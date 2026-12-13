@@ -92,7 +92,7 @@ class Reader {
   }
 }
 
-function openPage() {
+function openPage(withInspector = true) {
   const elements = new Map();
   const scheduled = new Map();
   const editor = new TextArea();
@@ -103,6 +103,8 @@ function openPage() {
 
   const document = new EventTarget();
   const window = new EventTarget();
+  if (withInspector) document.addEventListener("pii-guard:probe", () =>
+    document.dispatchEvent(new BrowserEvent("pii-guard:ready")));
   let selected = "";
   let timerId = 0;
   const dialogRoot = { querySelector: find };
@@ -124,16 +126,17 @@ function openPage() {
     ping: () => ({ ok: true, roster: "ok", count: 2, version: "1.2.0" }),
     note: () => ({ ok: true }),
     mask_text: (p) => ({
-      ok: true, text: p.text.replaceAll(ORIGINAL, TOKEN),
+      ok: true, strict: false, text: p.text.replaceAll(ORIGINAL, TOKEN),
       counts: p.text.includes(ORIGINAL) ? { "이름": 1 } : {},
     }),
-    check: (p) => ({ ok: true, total: p.text.includes(ORIGINAL) ? 1 : 0 }),
+    check: (p) => ({ ok: true, strict: false, total: p.text.includes(ORIGINAL) ? 1 : 0 }),
     mask_file: () => ({
       ok: true, name: "계약.masked.md", data: Buffer.from(MASKED, "utf8").toString("base64"),
       preview: MASKED, truncated: false, counts: { "이름": 1 }, mime: "text/markdown",
     }),
+    inspect_reply: (p) => ({ok: true, strict: false, total: 0, counts: {}, tokens: p.text.includes(TOKEN) ? 1 : 0, unknown: 0, unsafe: false}),
     restore_text: (p) => (
-      { ok: true, text: p.text.replaceAll(TOKEN, ORIGINAL), restored: 1, unknown: 0 }
+      { ok: true, strict: false, text: p.text.replaceAll(TOKEN, ORIGINAL), restored: 1, unknown: 0 }
     ),
   };
 
@@ -323,8 +326,22 @@ async function oldHostFile() {
   assert.ok(app.find(".notes").textContent.includes("미리 볼 수 없습니다"));
 }
 
+async function sendReviewed(app) {
+  app.editor.value = DRAFT;
+  app.fire(app.send, "click");
+  await tick();
+  app.press(".approve");
+  await tick();
+  assert.deepEqual(app.sent, [MASKED]);
+}
+
 async function explicitRestore() {
   const app = openPage();
+  app.select(TOKEN);
+  app.press(".view");
+  await tick();
+  assert.ok(!app.requested.some(p => p.op === "restore_text"));
+  await sendReviewed(app);
   app.select(TOKEN);
   app.document.dispatchEvent(new BrowserEvent("copy", { isTrusted: true }));
   await tick();
@@ -337,8 +354,16 @@ async function explicitRestore() {
   assert.ok(!app.requested.some((payload) => payload.op === "restore_text"));
   app.select(TOKEN);
   const restore = app.handlers.restore_text;
-  app.handlers.restore_text = () => ({ ok: true, text: DRAFT, restored: 1, unknown: 1 });
   app.press(".copy");
+  await tick();
+  assert.ok(!app.requested.some(p => p.op === "restore_text"));
+  app.press(".cancel");
+  await tick();
+  assert.ok(!app.requested.some(p => p.op === "restore_text"));
+  app.handlers.restore_text = () => ({ ok: true, strict: false, text: DRAFT, restored: 1, unknown: 1 });
+  app.press(".copy");
+  await tick();
+  app.press(".approve");
   await tick();
   assert.equal(app.find("dialog").open, false);
   assert.deepEqual(app.copied, []);
@@ -347,7 +372,7 @@ async function explicitRestore() {
   app.press(".copy");
   await tick();
   assert.equal(app.find("dialog").open, true);
-  assert.equal(app.find(".previews").textContent, "");
+  assert.equal(app.find(".previews").textContent, TOKEN);
   assert.deepEqual(app.copied, []);
   app.press(".approve");
   await tick();
@@ -383,7 +408,7 @@ async function healthChanges() {
 }
 
 async function diagnose() {
-  const app = openPage();
+  const app = openPage(false);
   app.editor.value = DRAFT;
   app.handlers.diagnose = () => ({ ok: true, detected: true });
   await tick();
@@ -412,6 +437,7 @@ async function diagnose() {
 async function strictReview() {
   const app = openPage();
   app.handlers.mask_text = ({text}) => ({ok: true, strict: true, text, counts: {}});
+  app.handlers.check = () => ({ok: true, strict: true, total: 0});
   app.editor.value = "일반 업무 안내";
   app.fire(app.send, "click");
   await tick();
@@ -427,8 +453,57 @@ async function strictReview() {
   assert.equal(app.sent.length, 1);
 }
 
+async function replyRisks() {
+  const app = openPage();
+  await sendReviewed(app);
+  app.select(TOKEN);
+  const clean = app.handlers.inspect_reply;
+  for (const change of [{unsafe: true}, {total: 1}, {unknown: 1}, {strict: true}, {ok: false}, {tokens: 0}]) {
+    app.handlers.inspect_reply = p => ({ ...clean(p), ...change });
+    app.press(".copy");
+    await tick();
+    assert.ok(!app.find("dialog").open);
+    assert.ok(!app.requested.some(p => p.op === "restore_text"));
+    assert.deepEqual(app.copied, []);
+  }
+  app.handlers.inspect_reply = p => ({...clean(p), total: 1, unsafe: true});
+  app.press(".inspect");
+  await tick();
+  assert.match(app.find(".reply").textContent, /보호할 항목 1건/);
+  assert.match(app.find(".reply").textContent, /링크/);
+  assert.ok(!app.find(".reply").textContent.includes(TOKEN));
+  app.handlers.inspect_reply = clean;
+  app.select("글".repeat(64001));
+  app.press(".inspect");
+  await tick();
+  assert.match(app.find(".reply").textContent, /64,000/);
+  app.select(TOKEN);
+  app.press(".view");
+  app.select("선택이 변경되었습니다");
+  await tick();
+  assert.ok(!app.find("dialog").open);
+  app.select(TOKEN);
+  app.window.dispatchEvent(new BrowserEvent("popstate"));
+  app.press(".view");
+  await tick();
+  assert.ok(!app.requested.some(p => p.op === "restore_text"));
+}
+
+async function failedChecks() {
+  for (const mode of ["missing", "broken", "policy", "bad-mask"]) {
+    const app = openPage(mode !== "missing");
+    if (mode === "broken") app.handlers.check = () => ({ok: false});
+    if (mode === "policy") app.handlers.check = () => ({ok: true, strict: true, total: 0});
+    if (mode === "bad-mask") app.handlers.mask_text = () => ({ok: true, text: "test"});
+    app.editor.value = "일반 글";
+    app.fire(app.send, "click");
+    await tick();
+    assert.deepEqual(app.sent, []);
+  }
+}
+
 const cases = [
-  strictReview, diagnose, reviewSend, editedDraft, editedInReview, reviewPastedText, reviewFile, oldHostFile, explicitRestore, healthChanges,
+  replyRisks, failedChecks, strictReview, diagnose, reviewSend, editedDraft, editedInReview, reviewPastedText, reviewFile, oldHostFile, explicitRestore, healthChanges,
 ];
 for (const fn of cases) await fn();
 console.log(`${cases.length} browser behavior scenarios passed`);

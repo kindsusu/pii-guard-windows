@@ -22,6 +22,7 @@ _HOTKEYS = {1: (ord("M"), "mask"), 2: (ord("R"), "restore")}
 _WM_HOTKEY = 0x0312
 _MODIFIERS = 0x4003  # MOD_NOREPEAT | MOD_CONTROL | MOD_ALT
 _REVIEW_LIMIT = 512 * 1024
+_REPLY_UNAVAILABLE = "답변을 검사하지 못했습니다. 보호 설정과 클립보드를 확인하고 다시 시도하세요."
 _OUTPUT = {"mask": "가명본", "restore": "실명 복원본", "ocr": "가명본"}
 _ROSTER_STATE = {
     "ok": "명부 읽음",
@@ -109,6 +110,40 @@ def _clipboard_action(mode: str) -> str:
     return f"클립보드 {label} {count}건"
 
 
+def _inspect_clipboard_reply() -> str:
+    from pii_guard.native import Host, PROTOCOL
+    from pii_guard.replies import MAX_REPLY_CHARS
+
+    try:
+        snapshot = clipboard.snapshot_text()
+        text = snapshot[1]
+        if not text.strip():
+            return "검사할 답변이 없습니다. 답변을 복사한 뒤 다시 시도하세요."
+        if len(text) > MAX_REPLY_CHARS:
+            return f"{MAX_REPLY_CHARS:,}자 이하의 답변을 복사해 다시 검사하세요."
+        result = Host(desktop=True).handle({"op": "inspect_reply", "text": text})
+        if clipboard.snapshot_text() != snapshot:
+            return "검사 중 클립보드가 바뀌었습니다. 다시 검사하세요."
+    except Exception:
+        return _REPLY_UNAVAILABLE
+
+    if (not isinstance(result, dict) or result.get("ok") is not True
+            or type(result.get("protocol")) is not int or result["protocol"] != PROTOCOL):
+        return _REPLY_UNAVAILABLE
+    total, tokens, unknown = (result.get(key) for key in ("total", "tokens", "unknown"))
+    unsafe = result.get("unsafe")
+    counts = result.get("counts")
+    if (any(type(n) is not int or not 0 <= n <= len(text) for n in (total, tokens, unknown))
+            or unknown > tokens or type(unsafe) is not bool or type(result.get("strict")) is not bool
+            or not isinstance(counts, dict) or any(type(n) is not int or n < 0 for n in counts.values())
+            or sum(counts.values()) != total):
+        return _REPLY_UNAVAILABLE
+
+    link_status = "주의" if unsafe else "감지 없음"
+    return (f"답변 검사 · 보호 대상 {total}건 · 토큰 {tokens}건(미등록·구형 등 {unknown}건)"
+            f" · 링크·마크업 {link_status}\n사용하기 전에 내용을 직접 확인하세요.")
+
+
 def _read_review(path: Path) -> str:
     if path.stat().st_size > _REVIEW_LIMIT:
         raise ValueError("검토 창은 512KB 이하의 텍스트 파일을 열 수 있습니다.")
@@ -183,6 +218,7 @@ class Desktop:
         for index, (label, handler) in enumerate((
             ("가명본 검토 후 복사", self.preview_clip),
             ("클립보드 복원", lambda: self.clip("restore")),
+            ("답변 검사", self.inspect_reply),
             ("월별 처리 현황", self.show_activity),
         )):
             button = ttk.Button(quick, text=label, command=handler)
@@ -348,6 +384,9 @@ class Desktop:
 
     def clip(self, mode):
         self.submit(lambda: _clipboard_action(mode), tray=True)
+
+    def inspect_reply(self):
+        self.submit(_inspect_clipboard_reply, tray=True)
 
     def preview_clip(self):
         from pii_guard.clip_review import open_review
@@ -539,6 +578,7 @@ class Desktop:
         return pystray.Icon("pii-guard", image, "PII Guard", pystray.Menu(
             item("PII Guard 창 열기", self.show, default=True),
             item("가명본 검토 후 복사", self.preview_clip),
+            item("답변 검사", self.inspect_reply),
             item("월별 처리 현황", self.show_activity),
             item("클립보드 가명 처리 · Ctrl+Alt+M", self.clip, "mask"),
             item("클립보드 실명 복원 · Ctrl+Alt+R", self.clip, "restore"),
@@ -648,8 +688,29 @@ def self_test() -> int:
             assert panel.report is None and panel.save_button.instate(["disabled"])
             panel.window.destroy()
             print("Verified monthly activity window and export controls.")
+
+            reply_button = next(button for button in app.actions if button.cget("text") == "답변 검사")
+            phone = "010-7234-8910"
+            text = f"연락처 {phone}\nhttps://example.invalid/"
+            original = clipboard.snapshot_text()
+            owner = root.winfo_id()
+            try:
+                assert clipboard.replace_text(original, text, owner=owner, prepare=lambda: None)
+                expected = clipboard.snapshot_text()
+                reply_button.invoke()
+                deadline = time.monotonic() + 15
+                while app.busy and time.monotonic() < deadline:
+                    root.update()
+                    time.sleep(0.02)
+                report = app.result.get()
+                assert not app.busy and "보호 대상 1건" in report and "링크·마크업 주의" in report
+                assert phone not in report and "example.invalid" not in report
+                assert clipboard.snapshot_text() == expected
+            finally:
+                assert clipboard.replace_text(clipboard.snapshot_text(), original[1], owner=owner, prepare=lambda: None)
+            print("Verified Windows reply inspection without modifying the clipboard.")
         icon = app.make_tray()
-        assert list(icon.menu)
+        assert "답변 검사" in {menu_item.text for menu_item in icon.menu}
         app.hotkeys.thread.start()
         if not app.hotkeys.ready.wait(3) or not app.hotkeys.registered:
             print("CI 세션에서 Ctrl+Alt 단축키를 등록할 수 없습니다.", file=sys.stderr)

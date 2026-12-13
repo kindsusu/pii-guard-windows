@@ -229,7 +229,46 @@ def verify_prompts(context, page, receiver, site):
     assert MASKED_PHONE.search(text) and FAKE_PHONE not in text, f"{site.name} request was not masked"
     assert page.locator("#prompt-count").inner_text() == "1"
     panel.diagnose(site)
+    verify_reply(page, panel, site, text)
+    assert not receiver.requests
     return panel
+
+
+def verify_reply(page, panel, site, masked):
+    # Check a synthetic assistant response without sending a second message.
+    page.evaluate("""([site, text]) => {
+        const reply = document.createElement(site === "Gemini" ? "model-response" : "div");
+        if (site === "ChatGPT") reply.setAttribute("data-message-author-role", "assistant");
+        if (site === "Claude") reply.className = "font-claude-response";
+        reply.id = "assistant-fixture";
+        reply.textContent = text;
+        document.body.appendChild(reply);
+    }""", [site.name, f"연락처 {FAKE_PHONE} https://example.invalid/"])
+
+    def status():
+        node = panel.node(lambda n: "reply" in attrs(n).get("class", "").split())
+        return content(node) if node else ""
+
+    panel.wait_for(lambda: "보호할 항목" in status() and "링크" in status(), "auto reply warning")
+    assert FAKE_PHONE not in status()
+    page.evaluate("""text => {
+        const el = document.getElementById("assistant-fixture");
+        el.textContent = text;
+    }""", masked)
+    panel.wait_for(lambda: "검출된 보호 항목 없음" in status(), "safe reply inspection")
+    page.evaluate("""() => {
+        const el = document.getElementById("assistant-fixture");
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        getSelection().removeAllRanges();
+        getSelection().addRange(range);
+    }""")
+    panel.click_node(panel.node(lambda n: attrs(n).get("class") == "view"))
+    dialog = panel.wait_for(panel.dialog, "reply restoration")
+    assert FAKE_PHONE in content(dialog)
+    assert FAKE_PHONE not in page.locator("#assistant-fixture").inner_text()
+    panel.click("cancel")
+    print(f"Verified {site.name} reply warning, approved token view and unchanged page.", flush=True)
 
 
 def verify_attachment(page, receiver, site, panel):

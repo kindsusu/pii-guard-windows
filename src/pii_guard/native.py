@@ -6,11 +6,11 @@
 확장 프로그램이 claude.ai에 붙여넣거나 보내거나 올리려는 글·파일을 여기로 넘기면, 이 PC의
 탐지 규칙·명부·매핑표로 가명 처리해 돌려준다. 같은 값은 Claude Code 훅과 같은 토큰이 된다.
 
-요청: {"id": 1, "op": "ping" | "diagnose" | "check" | "mask_text" | "restore_text" | "mask_file", ...}
+요청: {"id": 1, "op": "ping" | "diagnose" | "check" | "inspect_reply" | "mask_text" | "restore_text" | "mask_file", ...}
 응답: 응답 JSON(ASCII)을 base64로 만든 뒤 조각으로 나눠 보낸다. 브라우저는 네이티브 연결이
       보내는 메시지 하나를 1MB로 제한하기 때문이다. {"id": 1, "seq": 0, "last": true, "piece": "..."}
 
-오류 메시지에는 원래 값을 넣지 않는다. 기록(로그)도 남기지 않는다.
+답변 검사와 복원 기록에는 원문이나 토큰을 남기지 않는다.
 """
 
 from __future__ import annotations
@@ -28,10 +28,13 @@ from pathlib import Path
 from typing import Any
 
 HOST_NAME = "pii_guard.native"
+PROTOCOL = 195
+MAX_MESSAGE_BYTES = 10 * 1024 * 1024  # 5MiB 첨부의 base64 변환 크기 포함
 # extension/manifest.json 의 key 로 정해지는 확장 프로그램 ID (압축 풀린 상태로 설치해도 같다)
 DEFAULT_EXTENSION_ID = "monogofkccggcmdcldncplihpcenmiim"
 PIECE = 700_000  # 1MB 제한 안쪽
 MAX_FILE_BYTES = 5 * 1024 * 1024
+_DATA_OPS = {"diagnose", "check", "inspect_reply", "mask_file", "mask_text", "restore_text"}
 _SAFE_NAME = re.compile(r"[^\w.\- \[\]()가-힣]")
 # 확장 프로그램이 스스로 막은 일의 사유 (코드 → 동작, 사유)
 NOTE_REASONS = {
@@ -46,13 +49,20 @@ NOTE_REASONS = {
 # ── 메시지 입출력 ─────────────────────────────────────────────────────
 def read_message(stream) -> dict | None:
     header = stream.read(4)
-    if len(header) < 4:
+    if not header:
         return None
+    if len(header) != 4:
+        raise ValueError("잘린 메시지 헤더")
     (size,) = struct.unpack("<I", header)
+    if not 0 < size <= MAX_MESSAGE_BYTES:
+        raise ValueError("잘못된 메시지 크기")
     body = stream.read(size)
-    if len(body) < size:
-        return None
-    return json.loads(body.decode("utf-8"))
+    if len(body) != size:
+        raise ValueError("잘린 메시지")
+    message = json.loads(body.decode("utf-8"))
+    if not isinstance(message, dict):
+        raise ValueError("잘못된 메시지 형식")
+    return message
 
 
 def write_message(stream, message: dict) -> None:
@@ -71,7 +81,7 @@ def send_response(stream, request_id: Any, response: dict) -> None:
 
 # ── 처리 ──────────────────────────────────────────────────────────────
 class Host:
-    def __init__(self, guard=None):
+    def __init__(self, guard=None, *, desktop=False):
         managed = guard is None
         if managed:
             from pii_guard.hooks import Guard
@@ -79,6 +89,7 @@ class Host:
             guard = Guard()
         self.guard = guard
         self._managed = managed
+        self._desktop = desktop
         self._signature = None
         self._status = {"roster": "none", "count": 0}
 
@@ -90,7 +101,7 @@ class Host:
         from pii_guard.detector import build_analyzer
         from pii_guard.hooks import Guard
 
-        config = load_config()
+        config = load_config(fail_closed=True)
 
         def stamp(name):
             try:
@@ -114,21 +125,26 @@ class Host:
     def handle(self, request: dict) -> dict:
         from pii_guard import audit
 
+        op = request.get("op") if isinstance(request, dict) else None
         try:
-            if request.get("op") in {"ping", "diagnose", "mask_file", "mask_text", "check"}:
+            if not isinstance(op, str):
+                return {"ok": False, "error": "요청 형식이 올바르지 않습니다.", "protocol": PROTOCOL}
+            if op == "ping" or op in _DATA_OPS:
                 try:
                     self.refresh()
                 except Exception:
-                    return {"ok": False, "error": "명부 또는 설정을 읽지 못했습니다. 점검을 실행하세요."}
-                if self._status["roster"] == "missing" and request.get("op") != "ping":
-                    return {"ok": False, "error": "등록된 명부를 읽지 못해 중단했습니다."}
-            return self._handle(request)
+                    return {"ok": False, "error": "명부 또는 설정을 읽지 못했습니다. 점검을 실행하세요.",
+                            "protocol": PROTOCOL}
+                if self._status["roster"] == "missing" and op != "ping":
+                    return {"ok": False, "error": "등록된 명부를 읽지 못해 중단했습니다.", "protocol": PROTOCOL}
+            return {**self._handle(request), "protocol": PROTOCOL}
         finally:
-            audit.write("웹", self.guard.notes)
+            audit.write("Windows 트레이" if self._desktop else "웹", self.guard.notes)
             self.guard.notes.clear()
 
     def _handle(self, request: dict) -> dict:
         from pii_guard.hooks import Blocked
+        from pii_guard.replies import ReplyBlocked, inspect_reply, restore_reply
 
         op = request.get("op")
         note = self.guard.note
@@ -136,7 +152,7 @@ class Host:
             strict = self.guard.config.get("strict_protection", False)
             if op == "ping":
                 return {"ok": True, "version": version("pii-guard"), "strict": strict, **self._status}
-            if strict and self._status["roster"] == "cached" and op in {"diagnose", "check", "mask_text", "mask_file"}:
+            if strict and self._status["roster"] == "cached" and op in _DATA_OPS:
                 raise Blocked("엄격 보호 중에는 이전 명부를 사용할 수 없습니다.")
             count = request.get("fileCount", 0)
             if op == "check":
@@ -152,7 +168,7 @@ class Host:
                 found = self.guard.find(str(request.get("text") or ""))
                 if found:
                     note("나가는 요청", "차단", counts=found, reason="개인정보가 남은 요청")
-                return {"ok": True, "total": sum(found.values()), "counts": dict(found)}
+                return {"ok": True, "total": sum(found.values()), "counts": dict(found), "strict": strict}
             if op == "mask_text":
                 if not isinstance(request.get("text"), str):
                     raise Blocked("검사할 텍스트가 없습니다.")
@@ -164,15 +180,16 @@ class Host:
                 if found:
                     note("보내기·붙여넣기", "가명 처리", counts=found)
                 return {"ok": True, "strict": strict, "text": masked, "total": sum(found.values()), "counts": dict(found)}
+            if op == "inspect_reply":
+                result = inspect_reply(request.get("text"), self.guard, strict=strict)
+                if result["total"] or result["unsafe"] or result["unknown"]:
+                    note("답변 검사", "주의", counts=result["counts"], reason="답변에 검토할 내용 있음")
+                return result
             if op == "restore_text":
-                from pii_guard.masking import RestoreStats, restore_text
-                from pii_guard.tokens import TokenMap
-
-                stats = RestoreStats()
-                text = restore_text(str(request.get("text") or ""), TokenMap.load(), stats)
-                if stats.restored:
-                    note("복사·실명 보기", "실명 복원", counts={"토큰": stats.restored})
-                return {"ok": True, "text": text, "restored": stats.restored, "unknown": len(stats.unknown)}
+                result = restore_reply(request.get("text"), self.guard, purpose=request.get("purpose"),
+                                       approved_tokens=request.get("approvedTokens"), strict=strict)
+                note("복사·실명 보기", "실명 복원", counts={"토큰": result["restored"]})
+                return result
             if op == "mask_file":
                 out = self.mask_file(str(request.get("name") or "file"), str(request.get("data") or ""))
                 note("파일 올리기", "가명 사본", target=out["name"])
@@ -181,8 +198,12 @@ class Host:
                 reason = NOTE_REASONS.get(str(request.get("code") or ""))
                 if reason:
                     note(reason[0], "차단", reason=reason[1])
-                return {"ok": bool(reason)}
+                    return {"ok": True}
+                return {"ok": False, "error": "알 수 없는 차단 사유입니다."}
             return {"ok": False, "error": "알 수 없는 요청입니다."}
+        except ReplyBlocked as exc:
+            note("답변 복원" if op == "restore_text" else "답변 검사", "차단", reason=str(exc))
+            return {"ok": False, "error": str(exc)}
         except Exception as exc:  # noqa: BLE001 - 실패하면 확장 프로그램이 막는다(fail-closed)
             if isinstance(exc, Blocked):
                 note("파일 올리기" if op == "mask_file" else "요청", "차단", reason=str(exc))
@@ -242,7 +263,7 @@ def run(stdin=None, stdout=None) -> int:
     while True:
         try:
             request = read_message(stdin)
-        except (ValueError, OSError):
+        except (ValueError, OSError, RecursionError):
             return 1
         if request is None:
             return 0

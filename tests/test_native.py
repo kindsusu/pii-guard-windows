@@ -8,7 +8,8 @@ import pytest
 
 from pii_guard import Roster, build_analyzer
 from pii_guard.hooks import Guard
-from pii_guard.native import PIECE, Host, read_message, send_response, write_message
+from pii_guard.native import PIECE, PROTOCOL, Host, read_message, send_response, write_message
+from pii_guard.tokens import TOKEN_RE
 
 
 @pytest.fixture()
@@ -34,7 +35,7 @@ def decode(stream: io.BytesIO) -> list[dict]:
 
 
 def test_diagnose_uses_fixed_sample(host, tmp_path):
-    assert host.handle({"op": "diagnose", "text": "무시"}) == {"ok": True, "detected": True}
+    assert host.handle({"op": "diagnose", "text": "무시"}) == {"ok": True, "detected": True, "protocol": PROTOCOL}
     assert not (tmp_path / "pii-home" / "tokenmap.bin").exists()
 
 
@@ -45,7 +46,10 @@ def test_mask_and_restore_text(host):
     for value in ("홍길동", "010-1234-5678", "12하 3456"):
         assert value not in masked["text"]
     assert host.handle({"op": "check", "text": masked["text"]})["total"] == 0
-    back = host.handle({"op": "restore_text", "text": masked["text"]})
+    back = host.handle({
+        "op": "restore_text", "text": masked["text"], "purpose": "view",
+        "approvedTokens": [match[0] for match in TOKEN_RE.finditer(masked["text"])],
+    })
     assert back["text"] == secret and back["restored"] == 3
 
 
