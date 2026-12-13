@@ -39,6 +39,39 @@ def run(*args):
     subprocess.run([installed, *args], check=True, timeout=180)
 
 
+def test_activity(root, home):
+    from datetime import datetime
+
+    original = "연락처 공일공 일이삼사 오육칠팔입니다. / 123-하-4567 / 차대번호: kmhe3-41dbn-a123456"
+    source = root / "통화 기록.txt"
+    source.write_text(original, encoding="utf-8-sig")
+    run("mask", source)
+    output = root / "통화 기록.masked.txt"
+    content = output.read_text(encoding="utf-8-sig")
+    for prefix, secret in (("전화", "공일공"), ("차량번호", "123-하"), ("차대번호", "kmhe3")):
+        assert f"[{prefix}_" in content and secret not in content
+    run("restore", output)
+    assert source.read_bytes() == (root / "통화 기록.restored.txt").read_bytes()
+    run("log", "--verify")
+    summary = root / "집계.csv"
+    run("log", "--monthly-report", summary)
+    result = summary.read_text(encoding="utf-8-sig")
+    assert all(kind in result for kind in ("차대번호", "전화", "차량번호"))
+    assert all(secret not in result for secret in ("공일공", "123-하", "kmhe3", "통화 기록", "masked", "복원표"))
+    # 별도 시험 프로필의 사본만 손상시켜 검증 실패와 보고서 중단을 확인한다.
+    import shutil
+    isolated = root / "검증 오류 시험"
+    shutil.copytree(home / "activity", isolated / "activity")
+    log = isolated / "activity" / f"{datetime.now():%Y-%m}.jsonl"
+    log.write_bytes(log.read_bytes()[:-1])
+    refused = root / "실패.csv"
+    for args in (["--verify"], ["--monthly-report", refused]):
+        test = subprocess.run([installed, "log", *args], env={**os.environ, "PII_GUARD_HOME": str(isolated)},
+                              capture_output=True, timeout=60)
+        assert test.returncode == 1 and not refused.exists()
+    print("Verified spoken mobile, rental plate, VIN, private monthly report and damaged audit rejection.", flush=True)
+
+
 check_registration(False)
 with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as temp:
     root = Path(temp) / "한글 경로"
@@ -78,6 +111,7 @@ with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as temp:
         assert phone not in masked_clip and "[전화_" in masked_clip
         run("clip", "--restore")
         assert clipboard.get_text() == text
+        test_activity(root, home)
         from PIL import Image, ImageDraw, ImageFont
         page = Image.new("RGB", (1600, 360), "white")
         font = ImageFont.truetype(str(Path(os.environ["SystemRoot"]) / "Fonts" / "arial.ttf"), 106)

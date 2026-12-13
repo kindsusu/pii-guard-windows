@@ -9,12 +9,14 @@
 
 from __future__ import annotations
 
-import json
 import os
 from collections import Counter
 from datetime import datetime
 from pathlib import Path
 from typing import Iterable
+
+from pii_guard import audit_integrity
+from pii_guard.audit_integrity import Verification
 
 FIELDS = ("time", "surface", "action", "result", "counts", "target", "reason")
 
@@ -50,12 +52,8 @@ def write(surface: str, items: Iterable[dict]) -> None:
         now = datetime.now()
         folder = log_dir()
         folder.mkdir(parents=True, exist_ok=True)
-        lines = "".join(
-            json.dumps({"time": now.isoformat(timespec="seconds"), "surface": surface, **item}, ensure_ascii=False) + "\n"
-            for item in items
-        )
-        with open(folder / f"{now:%Y-%m}.jsonl", "a", encoding="utf-8") as f:
-            f.write(lines)
+        events = ({"time": now.isoformat(timespec="seconds"), "surface": surface, **item} for item in items)
+        audit_integrity.append(folder, f"{now:%Y-%m}", events)
     except Exception:  # noqa: BLE001
         pass
 
@@ -67,14 +65,47 @@ def record(surface: str, action: str, result: str, **kwargs) -> None:
 def read(month: str | None = None) -> list[dict]:
     """기록을 읽는다. month='2026-12'처럼 주면 그 달만, 없으면 전부."""
     folder = log_dir()
-    files = [folder / f"{month}.jsonl"] if month else sorted(folder.glob("*.jsonl"))
+    if month is not None:
+        audit_integrity.validate_month(month)
+        labels = [month]
+    else:
+        labels = audit_integrity.months(folder)
     out: list[dict] = []
-    for path in files:
-        if not path.is_file():
+    for label in labels:
+        path = folder / f"{label}.jsonl"
+        try:
+            with path.open("rb") as stream:
+                for raw in stream:
+                    try:
+                        out.append(audit_integrity.display_row(raw))
+                    except (ValueError, RecursionError):
+                        continue
+        except FileNotFoundError:
             continue
-        for line in path.read_text(encoding="utf-8").splitlines():
-            try:
-                out.append(json.loads(line))
-            except ValueError:
-                continue
     return out
+
+
+def verified_rows(month: str) -> tuple[Verification, list[dict]]:
+    """한 달을 한 번 읽어 검증 결과와 검증을 통과한 새 기록을 반환한다."""
+    return audit_integrity.inspect(log_dir(), month, collect=True)
+
+
+def verify(month: str | None = None) -> Verification:
+    """월별 연결과 체크포인트를 기록 값 노출 없이 검사한다."""
+    if month is not None:
+        result, _ = audit_integrity.inspect(log_dir(), month)
+        return result
+
+    folder = log_dir()
+    try:
+        labels = audit_integrity.months(folder)
+    except OSError:
+        return Verification(issues=("처리 기록 폴더를 읽을 수 없습니다.",))
+    checked = legacy = 0
+    issues = []
+    for label in labels:
+        result, _ = audit_integrity.inspect(folder, label)
+        checked += result.checked
+        legacy += result.legacy
+        issues.extend(result.issues)
+    return Verification(checked, legacy, tuple(issues))

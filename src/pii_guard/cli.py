@@ -249,7 +249,7 @@ def cmd_restore(args) -> int:
         dst = available(out_dir / f"{stem}.restored{src.suffix}", hwpx=args.hwpx)
         stats = restore_file(src, dst, tokens)
         stats.unknown.extend(path_stats.unknown)
-        audit.record("명령", "파일 복원", "실명 복원", counts={"토큰": stats.restored}, target=src.name)
+        audit.record("명령", "파일 복원", "실명 복원", counts={"토큰": stats.restored})
         print(f"{dst}  (복원 {stats.restored}건)")
         if args.hwpx and dst.suffix.lower() == ".md":
             from pii_guard.documents import markdown_to_hwpx
@@ -410,7 +410,35 @@ def cmd_log(args) -> int:
     """처리 기록을 보여 준다. 원래 값은 기록에 없다."""
     import csv
 
-    rows = audit.read(args.month)
+    from pii_guard.activity import month_key, monthly_report
+
+    try:
+        if args.month is not None:
+            month_key(args.month)
+        if args.verify:
+            result = audit.verify(args.month)
+            if not audit.enabled():
+                print("현재 처리 기록이 꺼져 있습니다.")
+            print(f"검증한 기록 {result.checked}건 · 이전 형식 {result.legacy}건은 검증 제외")
+            for issue in result.issues:
+                print(issue, file=sys.stderr)
+            return 1 if result.issues else 0
+        if args.monthly_report:
+            report = monthly_report(args.month)
+            print(report.status)
+            report.save(Path(args.monthly_report))
+            print(f"{report.month} 월별 집계 CSV를 저장했습니다.")
+            return 0
+        rows = audit.read(args.month)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    except FileExistsError:
+        print("같은 이름의 파일이 있습니다. 다른 이름을 지정하세요.", file=sys.stderr)
+        return 1
+    except OSError:
+        print("기록을 읽거나 집계 파일을 저장하지 못했습니다.", file=sys.stderr)
+        return 1
     if args.csv:
         with open(args.csv, "w", encoding="utf-8-sig", newline="") as f:
             writer = csv.writer(f)
@@ -588,8 +616,11 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("log", help="처리 기록(언제·어디서·무엇을 가명 처리하거나 막았는지)을 본다")
     p.add_argument("--month", metavar="YYYY-MM", help="이 달만 (기본: 전부)")
     p.add_argument("--last", type=int, default=30, help="마지막 몇 건을 볼지 (기본 30)")
-    p.add_argument("--summary", action="store_true", help="사용처·결과별 건수만")
-    p.add_argument("--csv", metavar="파일", help="엑셀에서 열 수 있는 CSV로 내보내기")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--summary", action="store_true", help="사용처·결과별 건수만")
+    mode.add_argument("--csv", metavar="파일", help="상세 기록을 CSV로 내보내기")
+    mode.add_argument("--verify", action="store_true", help="기록 변경 및 누락 점검 (기본 전체 달)")
+    mode.add_argument("--monthly-report", metavar="파일.csv", help="검증된 월별 집계만 저장 (기본 이번 달)")
     p.set_defaults(func=cmd_log)
 
     p = sub.add_parser("점검", aliases=["doctor"], help="설치가 제대로 동작하는지 한 번에 점검한다")

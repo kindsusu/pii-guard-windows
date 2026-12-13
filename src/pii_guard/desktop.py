@@ -95,6 +95,7 @@ def _clipboard_action(mode: str) -> str:
             return "이 PC에서 복원할 수 없는 토큰이 있어 클립보드를 유지했습니다."
         count = stats.restored
         label = "실명 복원"
+        counts = {"토큰": count}
     else:
         result, counts = Guard().tokenize(text)
         count = sum(counts.values())
@@ -104,7 +105,7 @@ def _clipboard_action(mode: str) -> str:
     if clipboard.get_text() != text:
         return "작업 중 클립보드가 바뀌어 결과를 복사하지 않았습니다."
     clipboard.set_text(result)
-    audit.record("Windows 트레이", "클립보드", label, counts={"항목": count})
+    audit.record("Windows 트레이", "클립보드", label, counts=counts)
     return f"클립보드 {label} {count}건"
 
 
@@ -141,9 +142,10 @@ class Desktop:
         self.output_dir = StringVar(root, str(output_root or home_dir().parent / "pii-guard-output"))
         self.auto_update = BooleanVar(root, False)
         self.review_window = None
+        self.activity_window = None
 
         root.title("PII Guard")
-        root.minsize(660, 415)
+        root.minsize(680, 470)
         root.protocol("WM_DELETE_WINDOW", self.hide)
         frame = ttk.Frame(root, padding=22)
         frame.pack(expand=True, fill="both")
@@ -174,6 +176,18 @@ class Desktop:
             index = len(self.actions)
             button.grid(row=index // 3, column=index % 3, sticky="ew", padx=4, pady=3)
             files.columnconfigure(index % 3, weight=1, uniform="files")
+            self.actions.append(button)
+
+        quick = ttk.LabelFrame(frame, text="클립보드와 기록", padding=8)
+        quick.pack(fill="x", pady=(0, 9))
+        for index, (label, handler) in enumerate((
+            ("가명본 검토 후 복사", self.preview_clip),
+            ("클립보드 복원", lambda: self.clip("restore")),
+            ("월별 처리 현황", self.show_activity),
+        )):
+            button = ttk.Button(quick, text=label, command=handler)
+            button.grid(row=0, column=index, sticky="ew", padx=4, pady=3)
+            quick.columnconfigure(index, weight=1, uniform="quick")
             self.actions.append(button)
 
         controls = ttk.Frame(frame)
@@ -325,6 +339,24 @@ class Desktop:
 
     def clip(self, mode):
         self.submit(lambda: _clipboard_action(mode), tray=True)
+
+    def preview_clip(self):
+        from pii_guard.clip_review import open_review
+
+        if self.root.state() == "withdrawn":
+            self.show()
+        open_review(self)
+
+    def show_activity(self):
+        from pii_guard.activity import ActivityWindow
+
+        if self.root.state() == "withdrawn":
+            self.show()
+        if self.activity_window and self.activity_window.window.winfo_exists():
+            self.activity_window.window.deiconify()
+            self.activity_window.window.lift()
+            return
+        self.activity_window = ActivityWindow(self)
 
     def review(self):
         from tkinter import Text, Toplevel
@@ -497,6 +529,8 @@ class Desktop:
 
         return pystray.Icon("pii-guard", image, "PII Guard", pystray.Menu(
             item("PII Guard 창 열기", self.show, default=True),
+            item("가명본 검토 후 복사", self.preview_clip),
+            item("월별 처리 현황", self.show_activity),
             item("클립보드 가명 처리 · Ctrl+Alt+M", self.clip, "mask"),
             item("클립보드 실명 복원 · Ctrl+Alt+R", self.clip, "restore"),
             pystray.Menu.SEPARATOR,
@@ -586,6 +620,25 @@ def self_test() -> int:
     try:
         root.update_idletasks()
         assert root.title() == "PII Guard"
+        if os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted":
+            import time
+            from pii_guard import clip_review
+            from pii_guard.activity import ActivityWindow
+
+            clip_review.self_test(app)
+            print("Verified Windows clipboard preview, cancellation, selection, stale approval and restoration.")
+            audit.record("웹", "합성 시험", "가명 처리", counts={"차량번호": 1})
+            panel = ActivityWindow(app)
+            deadline = time.monotonic() + 15
+            while app.busy and time.monotonic() < deadline:
+                root.update()
+                time.sleep(0.02)
+            assert panel.report and panel.report.exportable and panel.report.categories["차량번호"] == 1
+            assert panel.table.get_children() and not panel.save_button.instate(["disabled"])
+            panel.month.set("invalid")
+            assert panel.report is None and panel.save_button.instate(["disabled"])
+            panel.window.destroy()
+            print("Verified monthly activity window and export controls.")
         icon = app.make_tray()
         assert list(icon.menu)
         app.hotkeys.thread.start()

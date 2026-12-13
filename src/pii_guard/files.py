@@ -57,7 +57,7 @@ _HEADER_RULES = [
     (r"(이메일(주소)?|메일(주소)?|E-?MAIL)", "EMAIL_ADDRESS"),
     (r"(계좌(번호)?|환불계좌|급여계좌)", "KR_ACCOUNT"),
     (r"(주소|자택주소|거주지|상세주소|도로명주소|지번주소)", "KR_ADDRESS"),
-    (r"(차량번호|차번|번호판)", "KR_CAR_PLATE"),
+    (r"(차량(?:등록)?번호|자동차등록번호|차번|번호판)", "KR_CAR_PLATE"),
     (r"(차대번호|차대|VIN|VIN번호)", "KR_VIN"),
     (r"(운전)?면허(증)?(번호)?", "KR_DRIVER_LICENSE"),
     (r"카드번호", "CREDIT_CARD"),
@@ -82,8 +82,8 @@ _NUMBER_ENTITIES = {
     "KR_RRN", "KR_FRN", "KR_PHONE", "KR_ACCOUNT", "KR_CAR_PLATE", "KR_VIN", "KR_DRIVER_LICENSE",
     "CREDIT_CARD", "KR_PASSPORT", "KR_BRN", "KR_HEALTH_INS",
 }
-# 숫자가 띄엄띄엄 섞인 차대번호(17자리 영문·숫자)도 검사 대상에 넣는다
-_MAYBE_PII = re.compile(r"[가-힣]|\d{2,}|@|[A-HJ-NPR-Z0-9]{17}")
+# 숫자가 띄엄띄엄 섞인 차대번호와 VIN 라벨이 붙은 값도 검사한다.
+_MAYBE_PII = re.compile(r"[가-힣]|\d{2,}|@|[A-HJ-NPR-Z0-9]{17}|(?i:\bVIN\b)")
 _LONG_NUMBER = re.compile(r"(?<![\w\[])\d[\d\- ]{8,}\d(?![\w\]])")
 
 

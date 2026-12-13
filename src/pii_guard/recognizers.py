@@ -56,6 +56,36 @@ _PHONE_PATTERNS = [
     ),
 ]
 
+# 녹취에서 한 자리씩 읽은 휴대전화만 인식한다. 숫자 개수와 01x 접두어를 확인하며
+# 문장이나 표의 다음 칸으로 넘어가지 않는다.
+_SPOKEN_DIGITS = "공영일이삼사오육칠팔구"
+_SPOKEN_DIGIT = rf"[0-9{_SPOKEN_DIGITS}]"
+_SPOKEN_SEP = r" {0,4}(?:[-.] {0,4})?"
+_SPOKEN_STEP = rf"{_SPOKEN_SEP}{_SPOKEN_DIGIT}"
+# 이전 10자리 휴대전화는 묶음 형식이 보이면 그 경계를 우선한다.
+_SPOKEN_GROUP_SEP = r"(?: {0,4}[-.] {0,4}| {1,4})"
+_SPOKEN_LEGACY = rf"{_SPOKEN_GROUP_SEP}{_SPOKEN_DIGIT}{{3,4}}{_SPOKEN_GROUP_SEP}{_SPOKEN_DIGIT}{{4}}"
+_SPOKEN_LEFT = r"(?:(?<![가-힣A-Za-z0-9-])|(?<=(?:전화번호|휴대전화(?:번호)?|휴대폰(?:번호)?|연락처)[은는]?))"
+_SPOKEN_PHONE_PATTERN = Pattern(
+    "한글 숫자 휴대전화",
+    rf"{_SPOKEN_LEFT}[0공영]{_SPOKEN_SEP}[1일]{_SPOKEN_SEP}"
+    rf"(?:[0공영](?:{_SPOKEN_STEP}){{8}}|[16789일육칠팔구](?:{_SPOKEN_LEGACY}|(?:{_SPOKEN_STEP}){{7,8}}))"
+    rf"(?![-A-Za-z0-9]| {0,4}[-.] {0,4}{_SPOKEN_DIGIT})"
+    r"(?:(?![가-힣])|(?=(?:입니다|이에요|이었(?:습니다|어요)|이라고|이라고요|"
+    r"이(?:고|며|나|요)|으로|[로은는이가을를의도])(?![가-힣])))",
+    0.85,
+)
+
+
+class SpokenPhoneRecognizer(PatternRecognizer):
+    def __init__(self):
+        super().__init__(supported_entity=KR_PHONE, patterns=[_SPOKEN_PHONE_PATTERN],
+                         supported_language=LANG, name="SpokenPhoneRecognizer")
+
+    def invalidate_result(self, pattern_text: str) -> bool:
+        return not any(char in _SPOKEN_DIGITS for char in pattern_text)
+
+
 # ── 계좌 ──────────────────────────────────────────────────────────────
 _ACCOUNT_CUE = r"(?:계좌|입금|이체|송금|환불|예금주|은행|뱅크|농협|수협|신협|새마을|우체국|카카오|토스|케이뱅크)"
 _ACCOUNT_PATTERNS = [
@@ -78,10 +108,15 @@ _ACCOUNT_PATTERNS = [
 # ── 차량번호 ──────────────────────────────────────────────────────────
 _PLATE_CHARS = "가나다라마거너더러머버서어저고노도로모보소오조구누두루무부수우주아바사자배하허호"
 _PLATE_REGION = "서울|부산|대구|인천|광주|대전|울산|세종|경기|강원|충북|충남|전북|전남|경북|경남|제주"
+_VEHICLE_SEP = r" *+(?:- *+)?"
+# 줄바꿈이나 탭으로 나뉜 기존 번호판 표기도 계속 인식한다.
+_PLATE_PREFIX_SEP = rf"(?:{_VEHICLE_SEP}|\s)"
+_PLATE_SUFFIX_SEP = rf"(?:{_VEHICLE_SEP}|\s?-?\s?)"
 _PLATE_PATTERNS = [
     Pattern(
         "차량번호",
-        rf"(?<!\d)(?:(?:{_PLATE_REGION})\s?)?\d{{2,3}}\s?[{_PLATE_CHARS}]\s?-?\s?\d{{4}}(?![\d-])",
+        rf"(?<!\d)(?:(?:{_PLATE_REGION}){_PLATE_PREFIX_SEP})?\d{{2,3}}{_PLATE_PREFIX_SEP}"
+        rf"[{_PLATE_CHARS}]{_PLATE_SUFFIX_SEP}\d{{4}}(?![\d-])",
         0.6,
     ),
 ]
@@ -154,6 +189,12 @@ _LICENSE_PATTERNS = [
 # Presidio는 기본으로 대소문자를 무시하므로 (?-i:…)로 대문자만 인정한다.
 # 소스코드·로그의 소문자 식별자가 차대번호로 잡히는 것을 막기 위해서다.
 _VIN_CHARS = "A-HJ-NPR-Z0-9"
+_VIN_STEP = rf"{_VEHICLE_SEP}[{_VIN_CHARS}]"
+_LABELED_VIN = (
+    rf"(?a:(?=(?:{_VIN_STEP}){{0,16}}{_VEHICLE_SEP}[0-9])"
+    rf"(?=(?:{_VIN_STEP}){{0,16}}{_VEHICLE_SEP}[A-HJ-NPR-Z])"
+    rf"[{_VIN_CHARS}](?:{_VIN_STEP}){{16}}(?! *- *[A-Za-z0-9]))"
+)
 _VIN_PATTERNS = [
     Pattern(
         "차대번호",
@@ -187,7 +228,7 @@ def pattern_recognizers() -> list[PatternRecognizer]:
             name=f"{entity}_Custom",
         )
         for entity, patterns, context in specs
-    ]
+    ] + [SpokenPhoneRecognizer()]
 
 
 # ── 이름 주변 표현 ────────────────────────────────────────────────────
@@ -455,7 +496,7 @@ _CUE_SPECS = [
     (KR_PASSPORT, r"여권(?:번호)?", r"[A-Za-z]\d{8}|[A-Za-z]\d{3}[A-Za-z]\d{4}", False),
     (KR_DRIVER_LICENSE, r"(?:운전)?면허(?:증)?(?:번호)?",
      rf"{_REGION}\s?-?\s?\d{{2}}\s?-?\s?\d{{6}}\s?-?\s?\d{{2}}", False),
-    (KR_VIN, r"(?:차대(?:번호)?|VIN)", r"[A-HJ-NPR-Za-hj-npr-z0-9]{17}", False),
+    (KR_VIN, r"(?:차대(?:\s?번호)?|VIN(?:\s?번호)?)", _LABELED_VIN, False),
     (KR_BIRTH, r"(?:생년월일|생일|출생(?:일|년월일)?|DOB|Date\s?of\s?Birth|주민(?:등록)?번호\s?앞(?:자리|6자리)?)", _DATE, False),
     (KR_HEALTH_INS, r"(?:건강)?보험증?\s?번호|건보\s?번호|의료보험\s?번호", r"\d[\d\-]{9,12}\d", False),
     (IP_ADDRESS, r"(?:IP(?:\s?주소)?|아이피|접속\s?IP|접속지)",

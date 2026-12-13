@@ -344,8 +344,11 @@ def check_home() -> list[Result]:
     if not audit.enabled():
         results.append(Result(NOTE, "처리 기록", "꺼져 있음 (PII_GUARD_AUDIT=0)"))
     else:
-        rows = audit.read()
-        results.append(Result(OK, "처리 기록", f"{audit.log_dir()} (이번 달 {len(rows)}건)"))
+        check = audit.verify(datetime.now().strftime("%Y-%m"))
+        if check.issues:
+            results.append(Result(FIX, "처리 기록", check.issues[0], "기록과 체크포인트를 보존하고 담당자에게 문의하세요."))
+        else:
+            results.append(Result(OK, "처리 기록", f"이번 달 검증 {check.checked}건 · 이전 형식 {check.legacy}건은 검증 제외"))
     return results
 
 
