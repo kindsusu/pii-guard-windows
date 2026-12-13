@@ -190,9 +190,12 @@ class Desktop:
             quick.columnconfigure(index, weight=1, uniform="quick")
             self.actions.append(button)
 
+        from pii_guard.protection import show_settings
+
         controls = ttk.Frame(frame)
         controls.pack(fill="x")
         ttk.Button(controls, text="명부 상태 새로고침", command=self.refresh_status).pack(side="left")
+        ttk.Button(controls, text="보호 설정", command=lambda: show_settings(self)).pack(side="left", padx=(6, 0))
         self.update_check = ttk.Button(controls, text="업데이트 확인", command=self.update_now)
         self.update_check.pack(side="left", padx=6)
         self.update_toggle = ttk.Checkbutton(controls, text="자동 업데이트", command=self.toggle_updates,
@@ -271,8 +274,14 @@ class Desktop:
 
             result = {}
             try:
-                load_roster(load_config(), status=result)
+                config = load_config()
+                load_roster(config, status=result)
                 message = _ROSTER_STATE[result["roster"]]
+                if config.get("strict_protection"):
+                    if result["roster"] == "cached":
+                        message = "명부 연결 끊김 · 처리 중단"
+                    message = "엄격 보호 · " + message
+                message += f" · 기밀어 {len(config.get('confidential_terms', ()))}개"
             except Exception:
                 message = "명부 또는 설정을 읽지 못했습니다."
             self.queue(self.roster.set, message)

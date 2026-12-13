@@ -1,7 +1,7 @@
 // 입력과 첨부를 PC의 pii-guard로 검사한다. 가명 처리 결과는 전송 전에 사용자가 확인한다.
 // 실명 복원은 별도 버튼으로만 실행하며 복원한 값은 페이지에 쓰지 않는다.
 (() => {
-  const PREFIX = "(?:이름|사번|주민번호|외국인번호|전화|이메일|계좌|카드|차량번호|차대번호|면허번호|여권번호|사업자번호|주소|법인명|생년월일|건강보험번호|IP주소|기기번호|학번|민감정보|정보)";
+  const PREFIX = "(?:이름|사번|주민번호|외국인번호|전화|이메일|계좌|카드|차량번호|차대번호|면허번호|여권번호|사업자번호|주소|법인명|생년월일|건강보험번호|IP주소|기기번호|학번|민감정보|기밀|정보)";
   const TOKEN = new RegExp(String.raw`(?:\[\s*${PREFIX}\s*_\s*[A-Z]{12}\s*_\s*\d{4,}\s*\]|(?<![\[\p{L}\p{N}_])${PREFIX}\s*_\s*[A-Z]{12}\s*_\s*\d{4,}(?![\d\]]))`, "u");
   const LEGACY_TOKEN = new RegExp(String.raw`(?:\[\s*${PREFIX}\s*_\s*\d{4,}\s*\]|(?<![\[\p{L}\p{N}_])${PREFIX}_\d{4,}(?![\d\]]))`, "u");
   const PREVIEW_LIMIT = 4000;
@@ -310,7 +310,11 @@
         showError(res);
         return;
       }
-      if (res.text !== text || TOKEN.test(res.text) || LEGACY_TOKEN.test(res.text)) {
+      if (res.strict && res.text.length > PREVIEW_LIMIT) {
+        notify("엄격 보호에서는 전체 내용을 확인할 수 있도록 4,000자 이하로 나눠 주세요.", "warn");
+        return;
+      }
+      if (res.strict || res.text !== text || TOKEN.test(res.text) || LEGACY_TOKEN.test(res.text)) {
         const accepted = await review({
           title: "전송 전 가명 내용 확인",
           info: "남겨도 되는 내용인지 직접 확인하십시오. 이름 등 일부 정보가 탐지되지 않을 수 있습니다.",
@@ -419,7 +423,11 @@
         showError(res);
         return;
       }
-      if (res.text !== text || TOKEN.test(res.text) || LEGACY_TOKEN.test(res.text)) {
+      if (res.strict && res.text.length > PREVIEW_LIMIT) {
+        notify("엄격 보호에서는 전체 내용을 확인할 수 있도록 4,000자 이하로 나눠 주세요.", "warn");
+        return;
+      }
+      if (res.strict || res.text !== text || TOKEN.test(res.text) || LEGACY_TOKEN.test(res.text)) {
         const accepted = await review({
           title: "붙여넣을 가명 내용 확인",
           info: "입력창에 넣기 전에 가명 처리된 내용을 확인하십시오.",
@@ -444,6 +452,55 @@
       reader.onerror = () => reject(reader.error);
       reader.readAsDataURL(file);
     });
+  }
+
+  const APPROVAL_MS = 5 * 60 * 1000;
+  const MAX_FILE_COUNT = 16;
+  const MAX_APPROVALS = 64;
+  const MAX_CHECK_CHARS = 2 * 1024 * 1024;
+  const approvals = new Map();
+  let approvalTimer;
+  let approvalPage = location.href;
+
+  function resetApprovals() {
+    clearTimeout(approvalTimer);
+    approvals.clear();
+    approvalPage = location.href;
+  }
+
+  function discardExpiredApprovals() {
+    if (approvalPage !== location.href) resetApprovals();
+    clearTimeout(approvalTimer);
+    const now = Date.now();
+    let next = Infinity;
+    for (const [key, { expires }] of approvals) {
+      if (expires <= now || expires - now > APPROVAL_MS) approvals.delete(key);
+      else next = Math.min(next, expires);
+    }
+    if (next < Infinity) approvalTimer = setTimeout(discardExpiredApprovals, next - now);
+  }
+
+  function approveFiles(entries) {
+    discardExpiredApprovals();
+    const expires = Date.now() + APPROVAL_MS;
+    for (const { fingerprint } of entries) {
+      const key = JSON.stringify([fingerprint.name, fingerprint.size, fingerprint.sha256]);
+      approvals.delete(key);
+      approvals.set(key, { ...fingerprint, expires });
+      if (approvals.size > MAX_APPROVALS) approvals.delete(approvals.keys().next().value);
+    }
+    discardExpiredApprovals();
+  }
+
+  function wasApproved(file) {
+    if (!file || (file.name !== null && (typeof file.name !== "string" || !file.name || file.name.length > 255)) ||
+        !Number.isSafeInteger(file.size) || file.size < 1 || file.size > MAX_BYTES ||
+        typeof file.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(file.sha256)) return false;
+    // Presigned PUT의 원시 본문에는 파일명이 없을 수 있다. 이 경우에는 승인한 크기와 바이트를 확인한다.
+    if (file.name === null) {
+      return [...approvals.values()].some((entry) => entry.size === file.size && entry.sha256 === file.sha256);
+    }
+    return approvals.has(JSON.stringify([file.name, file.size, file.sha256]));
   }
 
   async function maskFiles(files, action) {
@@ -471,12 +528,25 @@
         problems.push(res.error || "가명 사본을 미리 볼 수 없습니다. PC의 pii-guard 버전을 확인하십시오.");
         continue;
       }
+      if (typeof res.name !== "string" || !res.name || res.name.length > 255 || typeof res.data !== "string" ||
+          res.data.length > 4 * Math.ceil(MAX_BYTES / 3)) {
+        problems.push("가명 사본의 파일명이나 크기를 확인할 수 없어 제외했습니다.");
+        continue;
+      }
       const bytes = Uint8Array.from(atob(res.data), (c) => c.charCodeAt(0));
+      if (!bytes.length || bytes.length > MAX_BYTES) {
+        problems.push("가명 사본이 비어 있거나 5MB를 넘어 제외했습니다.");
+        continue;
+      }
       const masked = new File([bytes], res.name, { type: res.mime });
+      const hash = await crypto.subtle.digest("SHA-256", bytes);
+      const sha256 = Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, "0")).join("");
+      const fingerprint = { name: masked.name, size: masked.size, sha256 };
       const counts = summary(res.counts);
       entries.push({
         label: counts ? `${masked.name} · ${counts}` : masked.name,
         file: masked,
+        fingerprint,
         text: res.preview,
         truncated: res.truncated,
       });
@@ -487,6 +557,10 @@
 
   function guardFiles(target, files, attach, editor) {
     return runAction(target, async (action) => {
+      if (files.length > MAX_FILE_COUNT) {
+        notify("파일은 한 번에 최대 16개까지 검토할 수 있습니다.", "warn");
+        return;
+      }
       const { entries, omitted } = await maskFiles(files, action);
       if (!requireCurrent(action) || !entries.length) return;
       const accepted = await review({
@@ -501,6 +575,7 @@
         ours.add(entry.file);
         dt.items.add(entry.file);
       }
+      approveFiles(entries);
       attach(dt);
     }, editor);
   }
@@ -600,10 +675,33 @@
     } catch {
       return; // 요청 번호를 모르면 답할 수 없다. page.js는 시간 초과로 막는다
     }
-    const res = await call({ op: "check", text: req.text });
-    document.dispatchEvent(
-      new CustomEvent("pii-guard:result", { detail: JSON.stringify({ id: req.id, ok: res.ok, total: res.total || 0, error: res.error }) }),
-    );
+    if (!Number.isSafeInteger(req?.id) || req.id < 1) return;
+    let result;
+    try {
+      if (typeof req.text !== "string" || req.text.length > MAX_CHECK_CHARS ||
+          !Array.isArray(req.files) || req.files.length > MAX_FILE_COUNT) {
+        result = { ok: false, error: "검사할 수 없는 요청이라 막았습니다." };
+      } else {
+        discardExpiredApprovals();
+        if (!req.files.every(wasApproved)) {
+          result = { ok: false, code: "raw-upload", error: "승인한 가명 사본과 동일한 파일만 올릴 수 있습니다. 다시 첨부하고 확인하세요." };
+        } else {
+          const res = await call({ op: "check", text: req.text, fileCount: req.files.length });
+          // PC 검사 중에 승인 시간이 지났거나 탭 승인표에서 사라진 파일도 막는다.
+          discardExpiredApprovals();
+          if (!req.files.every(wasApproved)) {
+            result = { ok: false, code: "raw-upload", error: "가명 사본의 승인 시간이 지났습니다. 다시 첨부하고 확인하세요." };
+          } else if (res.ok === true && Number.isSafeInteger(res.total) && res.total >= 0) {
+            result = { ok: true, total: res.total };
+          } else {
+            result = { ok: false, error: typeof res.error === "string" ? res.error : "PC 프로그램이 올바른 검사 결과를 반환하지 않았습니다." };
+          }
+        }
+      }
+    } catch {
+      result = { ok: false, error: "pii-guard 검사에 실패해 막았습니다." };
+    }
+    document.dispatchEvent(new CustomEvent("pii-guard:result", { detail: JSON.stringify({ id: req.id, ...result }) }));
   });
   document.addEventListener("pii-guard:blocked", (e) => {
     let problem;
@@ -640,7 +738,7 @@
     u.dot.className = `dot ${current ? "on" : "warn"}`;
     const roster = typeof res.version !== "string" ? "PC 프로그램 버전 확인 필요" :
       current ? `명부 ${res.count}개 확인` : rosterStatus[res.roster] || "명부 상태 확인 불가";
-    u.state.textContent = `pii-guard 연결됨 · ${roster}`;
+    u.state.textContent = `pii-guard 연결됨 · ${res.strict ? '엄격 보호 · ' : ''}${roster}`;
   }
 
   async function status() {
@@ -658,6 +756,7 @@
     if (pending && panel().dialog.open && panel().title.textContent === "실명 보기") cancelPending();
   });
   window.addEventListener("online", status);
+  for (const event of ["pagehide", "popstate", "hashchange"]) window.addEventListener(event, resetApprovals);
   window.addEventListener("pagehide", cancelPending);
   window.addEventListener("popstate", cancelPending);
   window.addEventListener("hashchange", cancelPending);

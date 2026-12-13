@@ -23,6 +23,9 @@ from pathlib import Path
 
 import regex as re
 
+# 키·토큰·비밀번호는 매핑표에 기록하지 않고 이 고정 문구로 바꾼다.
+SECRET_REDACTION = "[인증정보 삭제됨]"
+
 PREFIX = {
     "PERSON": "이름",
     "EMP_ID": "사번",
@@ -45,9 +48,12 @@ PREFIX = {
     "DEVICE_ID": "기기번호",
     "STUDENT_ID": "학번",
     "KR_SENSITIVE": "민감정보",
+    "SECRET": "인증정보",
+    "CONFIDENTIAL": "기밀",
 }
 DEFAULT_PREFIX = "정보"
-_ALL_PREFIXES = sorted({*PREFIX.values(), DEFAULT_PREFIX}, key=len, reverse=True)
+_ALL_PREFIXES = sorted({label for entity, label in PREFIX.items() if entity != "SECRET"} | {DEFAULT_PREFIX},
+                       key=len, reverse=True)
 _P = "|".join(_ALL_PREFIXES)
 
 # 정식 표기는 [이름_ABCDEFGHIJKL_0017]. 괄호나 밑줄 주변 공백이 바뀌어도 읽는다.
@@ -96,6 +102,8 @@ class TokenMap:
         return len(self._reverse) + len(self._legacy)
 
     def token_for(self, entity: str, value: str, *, numeric: bool = False) -> str:
+        if entity == "SECRET":
+            return SECRET_REDACTION
         prefix = PREFIX.get(entity, DEFAULT_PREFIX)
         key = f"{prefix}\x00{value}\x00{int(numeric)}"
         token = self._forward.get(key)

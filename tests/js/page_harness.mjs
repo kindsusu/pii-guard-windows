@@ -1,32 +1,74 @@
-// page.js(2차 방어)를 Node에서 돌려, 사이트별 요청 본문에서 검사할 글을 제대로 꺼내는지 본다.
-// 사용: node page_harness.mjs <page.js 경로>  → 표준 출력에 사례별 결과 JSON
+// page.js를 Node에서 돌려 지원 사이트의 요청 본문 검사와 첨부 전송을 확인한다.
 import fs from "node:fs";
 import vm from "node:vm";
+import { webcrypto } from "node:crypto";
 
 const src = fs.readFileSync(process.argv[2], "utf8");
+const FILE_NAME = "고객명단.masked.txt";
+const CONTENT = "합성 가명 사본";
+const MODIFIED = "합성 다른 사본";
+const UPLOAD = "https://files.oaiusercontent.com/file-test?se=1";
+const CHECK_URL = "https://gemini.google.com/api/send";
+const bytes = new TextEncoder().encode(CONTENT);
+const digest = Buffer.from(await webcrypto.subtle.digest("SHA-256", bytes)).toString("hex");
 const listeners = {};
 const checked = [];
 const blocked = [];
+const sent = [];
+let native = "ok";
+let approval = "approved";
+let duringCheck = null;
 const document = {
-  addEventListener: (t, f) => ((listeners[t] ||= []).push(f)),
-  dispatchEvent: (e) => {
-    if (e.type === "pii-guard:check") {
-      const req = JSON.parse(e.detail);
-      checked.push(req.text);
-      const total = /010-\d{4}-\d{4}|900101-1234567/.test(req.text) ? 1 : 0;
-      setTimeout(() => (listeners["pii-guard:result"] || []).forEach((f) => f({ detail: JSON.stringify({ id: req.id, ok: true, total }) })), 0);
+  addEventListener: (type, handler) => ((listeners[type] ||= []).push(handler)),
+  dispatchEvent: (event) => {
+    if (event.type === "pii-guard:check") {
+      const req = JSON.parse(event.detail);
+      checked.push(req);
+      const authorized = req.files.every(({ name, size, sha256 }) =>
+        approval === "approved" && (!name || name === FILE_NAME) && size === bytes.length && sha256 === digest);
+      const total = /010-\d{4}-\d{4}|900101-1234567|password=samplevalue|password=123456/.test(req.text) ? 1 : 0;
+      const result = !authorized ? { ok: false, code: "raw-upload" } :
+        native === "strict" && req.files.length ? { ok: false, error: "엄격 모드" } :
+        native === "failed" ? { ok: false } : native === "invalid" ? { ok: true } : { ok: true, total };
+      duringCheck?.();
+      setTimeout(() => (listeners["pii-guard:result"] || []).forEach((fn) =>
+        fn({ detail: JSON.stringify({ id: req.id, ...result }) })), 0);
     }
-    if (e.type === "pii-guard:blocked") blocked.push(JSON.parse(e.detail).code);
+    if (event.type === "pii-guard:blocked") blocked.push(JSON.parse(event.detail).code);
     return true;
   },
 };
-class CustomEvent { constructor(type, init) { this.type = type; this.detail = init.detail; } }
-const sent = [];
+
+class CustomEvent {
+  constructor(type, init) {
+    this.type = type;
+    this.detail = init?.detail;
+  }
+}
+
+class MockXHR {
+  open(method, url) { this.url = url; }
+  abort() {}
+  setRequestHeader() {}
+  dispatchEvent() {}
+  send(body) {
+    sent.push({ url: this.url, body: body instanceof FormData ? [...body.keys()] : body });
+  }
+}
+
 const ctx = {
-  document, CustomEvent, URL, URLSearchParams, FormData, Blob, File, Request, JSON, Promise, setTimeout, Map, TypeError,
+  document, CustomEvent, URL, URLSearchParams, FormData, Blob, File, Request, Response, TextDecoder,
+  setTimeout, clearTimeout, DOMException, crypto: webcrypto,
   location: { href: "https://gemini.google.com/app", origin: "https://gemini.google.com" },
-  fetch: async (input) => { sent.push(typeof input === "string" ? input : input.url); return { ok: true }; },
-  XMLHttpRequest: class { open() {} send() {} dispatchEvent() {} },
+  fetch: async (input, init) => {
+    const request = input instanceof Request ? input : new Request(input, init);
+    const type = request.headers.get("Content-Type") || "";
+    const body = type.startsWith("multipart/form-data") ?
+      [...(await request.formData()).keys()] : await request.text();
+    sent.push({ url: request.url, body });
+    return { ok: true };
+  },
+  XMLHttpRequest: MockXHR,
   ProgressEvent: class {},
   navigator: {},
 };
@@ -34,21 +76,83 @@ ctx.window = ctx;
 vm.createContext(ctx);
 vm.runInContext(src, ctx);
 
+const form = new FormData();
+form.append("attachment", new File([CONTENT], FILE_NAME, { type: "text/plain" }));
 const fReq = JSON.stringify([null, JSON.stringify([["고객 홍길동 010-1234-5678 보험 안내", 0, null, null, null, null, 0]])]);
+const blobRequest = () => new Request(UPLOAD, { method: "PUT", body: new Blob([CONTENT], { type: "text/plain" }) });
+const approvedFile = () => new File([CONTENT], FILE_NAME, { type: "text/plain" });
+
 const cases = {
   gemini_form: ["https://gemini.google.com/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate?bl=x", { method: "POST", body: "f.req=" + encodeURIComponent(fReq) + "&at=AJvLN6abc%3A1700000000000&" }],
   gemini_clean: ["https://gemini.google.com/_/BardChatUi/data/batchexecute?rpcids=x", { method: "POST", body: "f.req=" + encodeURIComponent(JSON.stringify([[["x", JSON.stringify(["안녕하세요"]), null, "generic"]]])) + "&at=AJ" }],
   chatgpt_json: ["https://chatgpt.com/backend-api/f/conversation", { method: "POST", body: JSON.stringify({ messages: [{ content: { parts: ["주민번호 900101-1234567 확인"] } }] }) }],
-  chatgpt_raw_upload: ["https://files.oaiusercontent.com/file-abc?se=1", { method: "PUT", body: new File(["x"], "고객명단.xlsx") }],
-  chatgpt_masked_upload: ["https://files.oaiusercontent.com/file-abc?se=1", { method: "PUT", body: new File(["x"], "고객명단.masked.xlsx") }],
+  chatgpt_raw_upload: [UPLOAD, { method: "PUT", body: new File(["자료"], "고객명단.txt") }],
+  chatgpt_masked_upload: [UPLOAD, { method: "PUT", body: approvedFile() }],
+  chatgpt_changed_file: [UPLOAD, { method: "PUT", body: new File([MODIFIED], FILE_NAME, { type: "text/plain" }) }],
+  chatgpt_changed_name: [UPLOAD, { method: "PUT", body: new File([CONTENT], "다른.masked.txt", { type: "text/plain" }) }],
+  chatgpt_blob_without_name: [UPLOAD, { method: "PUT", body: approvedFile().slice() }],
+  chatgpt_request_blob: [blobRequest()],
+  chatgpt_request_multipart: [new Request(CHECK_URL, { method: "POST", body: form })],
+  chatgpt_strict_upload: [UPLOAD, { method: "PUT", body: approvedFile() }],
+  chatgpt_no_approval: [UPLOAD, { method: "PUT", body: approvedFile() }],
+  native_check_failed: [UPLOAD, { method: "PUT", body: approvedFile() }],
+  native_check_invalid: [CHECK_URL, { method: "POST", body: "안내문" }],
+  uninspectable_upload: [UPLOAD, { method: "PUT", body: new ArrayBuffer(4) }],
+  unreadable_request: [new Request(UPLOAD, { method: "PUT", body: new Blob([CONTENT], { type: "image/png" }) })],
+  json_fields: [CHECK_URL, { method: "POST", body: JSON.stringify({ password: 123456, "개별 표지": { serial: 123456789 } }) }],
+  json_large_integer: [CHECK_URL, { method: "POST", body: '{"serial":1234567890123456789}' }],
+  json_sensitive_key: [CHECK_URL, { method: "POST", body: JSON.stringify({ "010-1234-5678": true }) }],
+  form_fields: [CHECK_URL, { method: "POST", body: new URLSearchParams({ password: "samplevalue" }) }],
   other_site_ignored: ["https://example.com/collect", { method: "POST", body: "010-1234-5678" }],
+  form_mutation: [CHECK_URL, { method: "POST", body: form }],
 };
-const out = {};
-for (const [name, [url, init]] of Object.entries(cases)) {
-  checked.length = 0; blocked.length = 0; sent.length = 0;
-  let error = null;
-  try { await ctx.window.fetch(url, init); } catch (e) { error = String(e.message); }
-  out[name] = { sent: sent.length === 1, blocked: [...blocked], checked: checked.join("\n") };
+
+function result() {
+  return {
+    sent: sent.length === 1,
+    body: sent[0]?.body,
+    blocked: [...blocked],
+    checked: checked.map((req) => req.text).join("\n"),
+    files: checked.flatMap((req) => req.files),
+  };
 }
+
+function reset() {
+  checked.length = 0;
+  blocked.length = 0;
+  sent.length = 0;
+  approval = "approved";
+  native = "ok";
+  duringCheck = null;
+}
+
+const out = {};
+for (const [name, args] of Object.entries(cases)) {
+  reset();
+  if (name === "chatgpt_strict_upload") native = "strict";
+  if (name === "chatgpt_no_approval") approval = "none";
+  if (name === "native_check_failed") native = "failed";
+  if (name === "native_check_invalid") native = "invalid";
+  if (name === "form_mutation") duringCheck = () => form.append("later", new File([MODIFIED], FILE_NAME));
+  try { await ctx.window.fetch(...args); } catch {}
+  out[name] = result();
+}
+
+reset();
+const xhrForm = new FormData();
+xhrForm.append("attachment", approvedFile());
+const xhr = new MockXHR();
+xhr.open("POST", CHECK_URL);
+duringCheck = () => xhrForm.append("later", new File([MODIFIED], FILE_NAME));
+xhr.send(xhrForm);
+await new Promise((resolve) => setTimeout(resolve, 25));
+out.xhr_form_mutation = result();
+
+reset();
+xhr.open("POST", CHECK_URL);
+duringCheck = () => xhr.abort();
+xhr.send(approvedFile());
+await new Promise((resolve) => setTimeout(resolve, 25));
+out.xhr_abort = result();
+
 console.log(JSON.stringify(out));
-process.exit(0); // 검사 시간 초과용 타이머를 기다리지 않는다

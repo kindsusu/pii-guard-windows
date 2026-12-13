@@ -251,6 +251,16 @@ def verify_attachment(page, receiver, site, panel):
     text = files[0][1]
     assert MASKED_PHONE.search(text) and FAKE_FILE_PHONE not in text, "Attachment was not masked"
     assert page.locator("#file-count").inner_text() == "1"
+    # The same name and size with different content must not reach our receiver.
+    assert page.evaluate("""async () => {
+      const [[name, text]] = window.fixtureFiles;
+      const body = new FormData();
+      body.append("upload", new File([text.replace("전화", "번호")], name, {type:"text/plain"}));
+      try { await fetch("/api/upload", {method: "POST", body}); return false; }
+      catch { return true; }
+    }""")
+    assert not receiver.requests
+    print("Verified altered attachment rejected after user approval.", flush=True)
 
 
 def main():

@@ -15,6 +15,7 @@ import regex as re
 from presidio_analyzer import EntityRecognizer, Pattern, PatternRecognizer, RecognizerResult
 
 from pii_guard.roster import Roster
+from pii_guard.tokens import SECRET_REDACTION
 
 LANG = "ko"
 
@@ -37,6 +38,109 @@ IP_ADDRESS = "IP_ADDRESS"
 DEVICE_ID = "DEVICE_ID"
 STUDENT_ID = "STUDENT_ID"
 KR_SENSITIVE = "KR_SENSITIVE"
+SECRET = "SECRET"
+CONFIDENTIAL = "CONFIDENTIAL"
+
+SECRET_LABEL = (
+    r"(?:(?:[a-z][a-z0-9]*+[-_]){0,8}(?:(?-i:[a-z][A-Za-z0-9]{0,23}(?=[A-Z])))?"
+    r"(?:api[ _-]?key|access[ _-]?token|refresh[ _-]?token|"
+    r"auth(?:entication)?[ _-]?token|client[ _-]?secret|secret[ _-]?key|access[ _-]?key(?:[ _-]?id)?|"
+    r"private[ _-]?key|pass(?:word|phrase|wd)|authorization|x-api-key)"
+    r"|비밀번호|암호|api[ _-]?키|(?:접근|액세스|갱신|인증)[ _-]?토큰|비밀[ _-]?키)"
+)
+CONFIDENTIAL_LABEL = r"(?:대외비|영업[ _-]?기밀|사내[ _-]?기밀|기밀[ _-]?정보|기밀|confidential|trade[ _-]?secret)"
+
+# 따옴표를 유지하고 JSON·코드의 이스케이프 문자는 값의 일부로 취급한다.
+_QUOTED_VALUES = (
+    r'"(?P<double>(?:\\[^\r\n]|[^"\\\r\n])*+)"'
+    r"|\x27(?P<single>(?:\\[^\r\n]|[^\x27\\\r\n])*+)\x27"
+    r"|\x60(?P<backtick>(?:\\[^\r\n]|[^\x60\\\r\n])*+)\x60"
+)
+_REDACTED = re.escape(SECRET_REDACTION)
+_SECRET_VALUE = (
+    rf"{_REDACTED}(?=[ \t]*(?:$|[\r\n\x27\x22\x60]))"
+    r"|(?:Bearer|Basic)[ \t]+[^ \t\r\n\x27\x22\x60]+"
+    r"|[^ \t\r\n\x27\x22\x60][^\r\n]*"
+)
+_JSON_SECRET_VALUE = (
+    rf"{_REDACTED}(?=$|[ \t\r\n,;|}}<>\x27\x22\x60])"
+    r"|(?:Bearer|Basic)[ \t]+[^ \t\r\n,;|}{<>\x27\x22\x60]+"
+    r"|[^ \t\r\n,;|}{<>\x27\x22\x60]+"
+)
+_CONFIDENTIAL_VALUE = r'[^|\r\n\t"\x27\x60][^|\r\n\t]*'
+
+
+def _assignment(label: str, plain_value: str, structured_value: str | None = None) -> re.Pattern:
+    return re.compile(
+        rf"""(?<![\w-])\*{{0,2}}(?P<quote>["'\x60])?{label}(?(quote)(?P=quote))\*{{0,2}}[ \t]*[:=](?!=)[ \t]*"""
+        rf"(?:{_QUOTED_VALUES}|"
+        rf"(?(quote)(?P<structured>{structured_value or plain_value})|(?P<plain>{plain_value}))"
+        r"|[\x22\x27\x60](?P<unclosed>[^\r\n]+))",
+        re.IGNORECASE,
+    )
+
+
+_ASSIGNMENTS = (
+    (SECRET, _assignment(SECRET_LABEL, _SECRET_VALUE, _JSON_SECRET_VALUE)),
+    (CONFIDENTIAL, _assignment(CONFIDENTIAL_LABEL, _CONFIDENTIAL_VALUE, _JSON_SECRET_VALUE)),
+)
+_CREDENTIAL_PATTERNS = (
+    re.compile(r"(?i)(?<![a-z0-9_-])Bearer[ \t]+([A-Za-z0-9._~+/-]{12,}=*)(?![a-z0-9_.-])"),
+    # 일반 값과 섞이지 않는 접두어가 있는 인증정보를 짧은 목록으로 보완한다.
+    re.compile(r"(?<![A-Za-z0-9_-])((?:sk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{20,}|"
+               r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
+               r"xox[baprs]-[A-Za-z0-9-]{16,}|(?:AKIA|ASIA)[A-Z0-9]{16}|"
+               r"eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{16,}))(?![A-Za-z0-9_-])"),
+)
+
+
+class ProtectionRecognizer(EntityRecognizer):
+    """명시한 인증정보·기밀 항목과 자주 쓰이는 인증 문자열 형식을 찾는다."""
+
+    def __init__(self):
+        super().__init__(supported_entities=[SECRET, CONFIDENTIAL], supported_language=LANG)
+
+    def load(self) -> None:
+        return None
+
+    def analyze(self, text, entities, nlp_artifacts=None):
+        results = []
+        for entity, rule in _ASSIGNMENTS:
+            if entity not in entities:
+                continue
+            for match in rule.finditer(text):
+                group = next(name for name in ("double", "single", "backtick", "plain", "structured", "unclosed")
+                             if match[name] is not None)
+                value = match[group]
+                if group in ("plain", "structured"):
+                    value = value.rstrip()
+                if value and value != SECRET_REDACTION:
+                    results.append(RecognizerResult(entity, match.start(group), match.start(group) + len(value), 0.99))
+        if SECRET in entities:
+            for rule in _CREDENTIAL_PATTERNS:
+                results.extend(RecognizerResult(SECRET, *m.span(1), 1.0) for m in rule.finditer(text))
+        return results
+
+
+class ConfidentialTermRecognizer(EntityRecognizer):
+    """사용자가 지정한 기밀 문구와 일치하는 부분을 찾는다."""
+
+    def __init__(self, terms: tuple[str, ...]):
+        self._terms = re.compile("|".join(re.escape(term) for term in sorted(set(terms), key=lambda s: (-len(s), s))),
+                                 re.IGNORECASE)
+        super().__init__(supported_entities=[CONFIDENTIAL], supported_language=LANG)
+
+    def load(self) -> None:
+        return None
+
+    def matches(self, text: str) -> bool:
+        return self._terms.search(text) is not None
+
+    def analyze(self, text, entities, nlp_artifacts=None):
+        if CONFIDENTIAL not in entities:
+            return []
+        return [RecognizerResult(CONFIDENTIAL, *match.span(), 0.98)
+                for match in self._terms.finditer(text, overlapped=True)]
 
 # 구분: 하이픈·점·빗금(앞뒤 공백 1칸 허용) 또는 공백 1~2칸
 _SEP = r"(?:\s?[-./]\s?|\s{1,2})"

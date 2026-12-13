@@ -261,4 +261,5 @@ def test_extension_knows_every_token_prefix():
 
     js = (Path(__file__).resolve().parents[1] / "extension" / "content.js").read_text(encoding="utf-8")
     listed = set(_re.search(r'const PREFIX = "\(\?:([^)]*)\)";', js).group(1).split("|"))
-    assert listed == {*PREFIX.values(), DEFAULT_PREFIX}
+    # 인증정보는 영구 삭제 표식만 쓰므로 복원할 수 있는 토큰 목록에 없어야 한다.
+    assert listed == ({*PREFIX.values(), DEFAULT_PREFIX} - {PREFIX["SECRET"]})

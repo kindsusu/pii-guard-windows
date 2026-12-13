@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import json
+import re
 from collections import Counter
 from dataclasses import dataclass, field
 
 from presidio_analyzer import AnalyzerEngine
 
 from pii_guard.detector import Span, detect
+from pii_guard.recognizers import SECRET
 from pii_guard.tokens import PREFIX, TOKEN_RE, TokenMap, canonical
 
 
@@ -28,12 +31,12 @@ class MaskStats:
 
 
 def merge_spans(spans: list[Span]) -> list[Span]:
-    """겹치는 구간을 하나로 합친다. 유형은 점수가 가장 높은 쪽을 따른다."""
+    """겹친 구간을 합친다. 인증정보 우선이며 다른 유형끼리는 점수가 높은 쪽을 따른다."""
     merged: list[Span] = []
     for span in sorted(spans, key=lambda s: (s.start, -s.end)):
         if merged and span.start < merged[-1].end:
             last = merged[-1]
-            best = max(last, span, key=lambda s: (s.score, s.end - s.start))
+            best = max(last, span, key=lambda s: (s.entity == SECRET, s.score, s.end - s.start))
             merged[-1] = Span(last.start, max(last.end, span.end), best.entity, best.score)
         else:
             merged.append(span)
@@ -62,6 +65,27 @@ def text_chunks(text: str, max_chars: int = 4000) -> list[tuple[int, str]]:
     return chunks
 
 
+_JSON_SCALAR = re.compile(r"(?:true|false|null|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)")
+
+
+def _is_json_scalar(text: str, start: int, end: int, value: str) -> bool:
+    """JSON에서 따옴표 없는 스칼라가 토큰으로 바뀌어도 문법을 유지한다."""
+    if not _JSON_SCALAR.fullmatch(value):
+        return False
+    left = start - 1
+    while left >= 0 and text[left].isspace():
+        left -= 1
+    if left < 0 or text[left] != ":":
+        return False
+    left -= 1
+    while left >= 0 and text[left].isspace():
+        left -= 1
+    right = end
+    while right < len(text) and text[right].isspace():
+        right += 1
+    return left >= 0 and text[left] == '"' and (right == len(text) or text[right] in ",}]")
+
+
 def mask_text(
     analyzer: AnalyzerEngine, text: str, tokens: TokenMap, *, where: str = ""
 ) -> tuple[str, MaskStats]:
@@ -73,6 +97,8 @@ def mask_text(
     for span in merge_spans(detect(analyzer, text)):
         value = text[span.start : span.end]
         token = tokens.token_for(span.entity, value)
+        if span.entity == SECRET and _is_json_scalar(text, span.start, span.end, value):
+            token = json.dumps(token, ensure_ascii=False)
         out += [text[pos : span.start], token]
         pos = span.end
         stats.replaced[PREFIX.get(span.entity, "정보")] += 1

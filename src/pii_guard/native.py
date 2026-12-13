@@ -106,7 +106,9 @@ class Host:
         roster = load_roster(config, status=status)
         guard = Guard(config=config)
         if status["roster"] != "missing":
-            guard = Guard(build_analyzer(roster, model=config["model"], use_ner=config["use_ner"]), config)
+            analyzer = build_analyzer(roster, model=config["model"], use_ner=config["use_ner"],
+                                      confidential_terms=config.get("confidential_terms", ()))
+            guard = Guard(analyzer, config)
         self.guard, self._signature, self._status = guard, signature, status
 
     def handle(self, request: dict) -> dict:
@@ -126,11 +128,22 @@ class Host:
             self.guard.notes.clear()
 
     def _handle(self, request: dict) -> dict:
+        from pii_guard.hooks import Blocked
+
         op = request.get("op")
         note = self.guard.note
         try:
+            strict = self.guard.config.get("strict_protection", False)
             if op == "ping":
-                return {"ok": True, "version": version("pii-guard"), **self._status}
+                return {"ok": True, "version": version("pii-guard"), "strict": strict, **self._status}
+            if strict and self._status["roster"] == "cached" and op in {"diagnose", "check", "mask_text", "mask_file"}:
+                raise Blocked("엄격 보호 중에는 이전 명부를 사용할 수 없습니다.")
+            count = request.get("fileCount", 0)
+            if op == "check":
+                if type(count) is not int or count < 0 or not isinstance(request.get("text"), str):
+                    raise Blocked("검사 요청 형식이 올바르지 않습니다.")
+            if strict and (op == "mask_file" or (op == "check" and count)):
+                raise Blocked("엄격 보호 중에는 웹에 파일을 첨부할 수 없습니다. 필요한 글만 가려서 사용하세요.")
             if op == "diagnose":
                 # 사용자 입력을 처리하거나 차단 기록·토큰을 만들지 않는다.
                 found = self.guard.find("연락처 010-1234-5678")
@@ -141,10 +154,16 @@ class Host:
                     note("나가는 요청", "차단", counts=found, reason="개인정보가 남은 요청")
                 return {"ok": True, "total": sum(found.values()), "counts": dict(found)}
             if op == "mask_text":
+                if not isinstance(request.get("text"), str):
+                    raise Blocked("검사할 텍스트가 없습니다.")
+                if strict:
+                    raw_counts = self.guard.find(request["text"])
+                    if raw_counts.get("인증정보") or raw_counts.get("기밀"):
+                        raise Blocked("엄격 보호 중에는 인증정보나 기밀이 포함된 원문을 사용할 수 없습니다.")
                 masked, found = self.guard.tokenize(str(request.get("text") or ""))
                 if found:
                     note("보내기·붙여넣기", "가명 처리", counts=found)
-                return {"ok": True, "text": masked, "total": sum(found.values()), "counts": dict(found)}
+                return {"ok": True, "strict": strict, "text": masked, "total": sum(found.values()), "counts": dict(found)}
             if op == "restore_text":
                 from pii_guard.masking import RestoreStats, restore_text
                 from pii_guard.tokens import TokenMap
@@ -165,8 +184,6 @@ class Host:
                 return {"ok": bool(reason)}
             return {"ok": False, "error": "알 수 없는 요청입니다."}
         except Exception as exc:  # noqa: BLE001 - 실패하면 확장 프로그램이 막는다(fail-closed)
-            from pii_guard.hooks import Blocked
-
             if isinstance(exc, Blocked):
                 note("파일 올리기" if op == "mask_file" else "요청", "차단", reason=str(exc))
                 return {"ok": False, "error": str(exc)}
@@ -192,17 +209,21 @@ class Host:
             from pii_guard.files import read_text
             from pii_guard.tokens import TOKEN_RE, canonical
 
-            masked = view.read_bytes()
-            preview, _ = read_text(view)
-            if not preview.strip():
-                raise Blocked("읽을 수 있는 글이 없어 첨부하지 않았습니다. 스캔 문서는 먼저 OCR로 확인하세요.")
-            counts = Counter(canonical(m)[1:].split("_", 1)[0] for m in TOKEN_RE.finditer(preview))
-            out_name = view.name
-            view.unlink(missing_ok=True)  # 올릴 때마다 임시 원본 경로가 달라 다시 쓸 일이 없다
             try:
-                view.parent.rmdir()
-            except OSError:
-                pass
+                masked = view.read_bytes()
+                preview, _ = read_text(view)
+                if not preview.strip():
+                    raise Blocked("읽을 수 있는 글이 없어 첨부하지 않았습니다. 스캔 문서는 먼저 OCR로 확인하세요.")
+                if self.guard.find(preview) or self.guard.find(view.name):
+                    raise Blocked("가명 사본 재검사에서 보호 대상이 남아 있어 첨부하지 않았습니다.")
+                counts = Counter(canonical(m)[1:].split("_", 1)[0] for m in TOKEN_RE.finditer(preview))
+                out_name = view.name
+            finally:
+                view.unlink(missing_ok=True)
+                try:
+                    view.parent.rmdir()
+                except OSError:
+                    pass
         return {
             "ok": True,
             "name": out_name,

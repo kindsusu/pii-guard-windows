@@ -152,7 +152,7 @@ function openPage() {
   });
   Object.assign(window, { getSelection: () => selected });
   const context = vm.createContext({
-    document, window, Event: BrowserEvent, MouseEvent: BrowserEvent, KeyboardEvent: BrowserEvent,
+    document, window, crypto: globalThis.crypto, Event: BrowserEvent, MouseEvent: BrowserEvent, KeyboardEvent: BrowserEvent,
     ClipboardEvent: BrowserEvent, DragEvent: BrowserEvent, CustomEvent: BrowserEvent,
     HTMLInputElement: Input, HTMLTextAreaElement: TextArea, File, FileReader: Reader, DataTransfer, atob,
     navigator: { clipboard: { writeText: async (value) => copied.push(value) } },
@@ -265,7 +265,10 @@ async function reviewFile() {
     assert.deepEqual(app.input.files, []);
   };
   choose();
-  await tick();
+  for (let i = 0; i < 100 && !app.find("dialog").open; i++) {
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  assert.equal(app.find("dialog").open, true);
   assert.deepEqual(app.chosen, []);
   assert.ok(app.find(".previews").textContent.includes(MASKED));
   assert.equal(app.find(".previews").textContent.includes(ORIGINAL), false);
@@ -274,12 +277,37 @@ async function reviewFile() {
   assert.deepEqual(app.chosen, []);
 
   choose();
-  await tick();
+  for (let i = 0; i < 100 && !app.find("dialog").open; i++) {
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  assert.equal(app.find("dialog").open, true);
   app.press(".approve");
   await tick();
   assert.equal(app.chosen.length, 2);
   assert.ok(app.chosen.every(([file]) => file.name === "계약.masked.md"));
   assert.equal(await app.chosen[0][0].text(), MASKED);
+  const file = app.chosen[0][0];
+  const sha256 = Buffer.from(await crypto.subtle.digest("SHA-256", await file.arrayBuffer())).toString("hex");
+  const results = [];
+  app.document.addEventListener("pii-guard:result", e => results.push(JSON.parse(e.detail)));
+  async function check(details) {
+    const id = results.length + 1;
+    const payload = {id, text: "", files: [{name: file.name, size: file.size, sha256, ...details}]};
+    app.document.dispatchEvent(new BrowserEvent("pii-guard:check", {detail: JSON.stringify(payload)}));
+    await tick();
+    assert.equal(results.at(-1).id, id);
+    return results.at(-1);
+  }
+  assert.equal((await check({})).ok, true);
+  assert.equal(app.requested.at(-1).fileCount, 1);
+  assert.equal((await check({sha256: "0".repeat(64)})).ok, false);
+  assert.equal((await check({name: "다름.masked.md"})).ok, false);
+  assert.equal((await check({size: file.size + 1})).ok, false);
+  app.handlers.check = () => ({ok: true});
+  assert.equal((await check({})).ok, false);
+  app.handlers.check = () => ({ok: true, total: 0});
+  app.window.dispatchEvent(new BrowserEvent("pagehide"));
+  assert.equal((await check({})).ok, false);
   assert.equal(app.find(".previews").textContent, "");
 }
 
@@ -381,8 +409,26 @@ async function diagnose() {
   assert.ok(app.find(".diagnosis").hidden);
 }
 
+async function strictReview() {
+  const app = openPage();
+  app.handlers.mask_text = ({text}) => ({ok: true, strict: true, text, counts: {}});
+  app.editor.value = "일반 업무 안내";
+  app.fire(app.send, "click");
+  await tick();
+  assert.equal(app.find("dialog").open, true);
+  assert.deepEqual(app.sent, []);
+  app.press(".approve");
+  await tick();
+  assert.deepEqual(app.sent, ["일반 업무 안내"]);
+  app.editor.value = "가".repeat(4001);
+  app.fire(app.send, "click");
+  await tick();
+  assert.equal(app.find("dialog").open, false);
+  assert.equal(app.sent.length, 1);
+}
+
 const cases = [
-  diagnose, reviewSend, editedDraft, editedInReview, reviewPastedText, reviewFile, oldHostFile, explicitRestore, healthChanges,
+  strictReview, diagnose, reviewSend, editedDraft, editedInReview, reviewPastedText, reviewFile, oldHostFile, explicitRestore, healthChanges,
 ];
 for (const fn of cases) await fn();
 console.log(`${cases.length} browser behavior scenarios passed`);

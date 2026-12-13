@@ -63,6 +63,7 @@ def _rules():
     # 명부 원문을 검토 상태에 따로 보관하지 않는다.
     payload = json.dumps(
         [settings["rosters"], settings["model"], settings["use_ner"],
+         settings.get("confidential_terms"), settings.get("strict_protection"),
          sorted(roster.names), sorted(roster.emp_ids), sorted(roster.strict_names)],
         sort_keys=True, ensure_ascii=False,
     )
@@ -79,7 +80,8 @@ def prepare() -> Preview:
     if len(source[1]) > _LIMIT:
         raise ReviewError("클립보드 글이 너무 깁니다. 나눠 복사하거나 파일 가명 처리를 사용하세요.")
     roster, settings, revision = _rules()
-    analyzer = build_analyzer(roster, model=settings["model"], use_ner=settings["use_ner"])
+    analyzer = build_analyzer(roster, model=settings["model"], use_ner=settings["use_ner"],
+                              confidential_terms=settings.get("confidential_terms", ()))
     with map_lock():
         map_revision = _map_revision()
         tokens = TokenMap.load()

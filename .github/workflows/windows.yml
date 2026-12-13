@@ -106,7 +106,7 @@ jobs:
           sha256sum "${files[0]}" > SHA256SUMS.txt
           echo "sha256=$(cut -d' ' -f1 SHA256SUMS.txt)" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
-          gh release create "v$version" "${files[0]}" SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "PII Guard for Windows $version" --notes "Windows x64용 공개판입니다. 복사 전에 가명본을 검토하고 누락된 부분을 직접 가릴 수 있습니다. 한글과 숫자가 섞인 휴대전화번호, 차량번호와 차대번호 탐지를 개선했습니다. 처리 기록 검증과 월간 통계 CSV 저장을 지원합니다. 설치 파일에 코드 서명이 없어 알 수 없는 게시자로 표시될 수 있습니다. SHA256SUMS.txt와 대조하고 매핑표를 백업한 후 트레이와 브라우저를 종료하세요. 모든 사용자에게 설치되며 Claude Code 관리 설정과 탐색기 메뉴를 등록합니다. 브라우저 확장은 별도로 불러오세요. [설치 및 사용 안내](https://github.com/$GITHUB_REPOSITORY/blob/v$version/README.md)"
+          gh release create "v$version" "${files[0]}" SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "PII Guard for Windows $version" --notes "Windows x64용 공개판입니다. 인증정보는 복원할 수 없게 삭제하고 지정한 기밀어를 가명 처리합니다. 보호 설정에서 엄격 보호를 선택할 수 있습니다. 첨부할 때 승인한 가명 사본과 실제 파일을 대조합니다. 설치 후 확장을 다시 로드하고 AI 탭을 새로 고치세요. 설치 파일에 코드 서명이 없어 알 수 없는 게시자로 표시될 수 있습니다. SHA256SUMS.txt와 대조하고 매핑표를 백업한 후 트레이와 브라우저를 종료하세요. 모든 사용자에게 설치되며 Claude Code 관리 설정과 탐색기 메뉴를 등록합니다. 브라우저 확장은 별도로 불러오세요. [설치 및 사용 안내](https://github.com/$GITHUB_REPOSITORY/blob/v$version/README.md)"
 
   verify-update:
     needs: release

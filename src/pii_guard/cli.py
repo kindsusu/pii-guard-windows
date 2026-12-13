@@ -55,6 +55,8 @@ def load_config() -> dict:
     # 공용 명부·엄격 규칙 이름은 사용자 설정에 더한다(사용자가 지울 수 없음)
     for key in ("rosters", "strict_names"):
         config[key] = list(dict.fromkeys([*machine.get(key, []), *config[key]]))
+    from pii_guard.protection import read
+    config["strict_protection"], config["confidential_terms"] = read()
     return config
 
 
@@ -138,6 +140,8 @@ def load_roster(config: dict, *, require: bool = False, status: dict | None = No
     if status is not None:
         status.update(roster="missing" if missing else "cached" if stale else "ok" if fresh else "none",
                       count=len(fresh))
+    if require and stale and config.get("strict_protection"):
+        raise RosterUnavailable("엄격 보호 중에는 이전 명부를 사용할 수 없습니다. 연결을 확인하세요.")
     if require and missing:
         raise RosterUnavailable(
             f"등록된 명부({', '.join(missing)})를 읽지 못해 이름 보호를 할 수 없음. 명부 위치(공유 폴더 연결)를 확인하십시오."
@@ -151,7 +155,8 @@ def build(config: dict):
     roster = load_roster(config, require=True)
     if not roster.names:
         print("경고: 등록된 명부가 없음. 이름은 호칭 단서로만 찾는다 (pii-guard config --add-roster)", file=sys.stderr)
-    return build_analyzer(roster, model=config["model"], use_ner=config["use_ner"])
+    return build_analyzer(roster, model=config["model"], use_ner=config["use_ner"],
+                          confidential_terms=config.get("confidential_terms", ()))
 
 
 # ── 리포트 ────────────────────────────────────────────────────────────
@@ -338,6 +343,14 @@ def cmd_clip(args) -> int:
 
 
 def cmd_config(args) -> int:
+    if args.strict_protection or args.terms_file:
+        from pii_guard.protection import update
+        try:
+            text = Path(args.terms_file).read_text(encoding="utf-8-sig") if args.terms_file else None
+            update(strict={"on": True, "off": False, None: None}[args.strict_protection], terms_text=text)
+        except (OSError, ValueError):
+            print("설정을 저장하지 못했습니다. Windows 계정과 기밀어 파일 형식을 확인하세요.", file=sys.stderr)
+            return 1
     # 고치는 것은 사용자 설정만. PC 공용 설정(설치 파일이 씀)은 그대로 둔다
     user = {"rosters": [], "strict_names": []}
     if config_path().exists():
@@ -357,6 +370,7 @@ def cmd_config(args) -> int:
     config = load_config()
     roster = load_roster(config)
     print(f"설정 파일: {config_path()}")
+    print(f"엄격 보호 {'켜짐' if config['strict_protection'] else '꺼짐'} · 기밀어 {len(config['confidential_terms'])}개")
     if machine_config_path().is_file():
         print(f"PC 공용 설정: {machine_config_path()}")
     print(f"명부 파일 {len(config['rosters'])}개 → 이름 {len(roster.names)}개, 사번 {len(roster.emp_ids)}개")
@@ -604,6 +618,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--add-roster", action="append", metavar="파일")
     p.add_argument("--remove-roster", action="append", metavar="파일")
     p.add_argument("--strict-name", action="append", metavar="이름")
+    p.add_argument("--strict-protection", choices=["on", "off"], help="엄격 보호 켜기·끄기")
+    p.add_argument("--terms-file", metavar="파일", help="기밀어 목록 교체 (UTF-8, 한 줄에 하나)")
     p.set_defaults(func=cmd_config)
 
     p = sub.add_parser("hook", help="Claude Code·Codex·Antigravity 훅으로 실행된다 (표준 입력 JSON)")

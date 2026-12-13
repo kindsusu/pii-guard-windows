@@ -1,4 +1,4 @@
-"""확장 프로그램 2차 방어(page.js)가 claude.ai·ChatGPT·Gemini 요청 본문에서 글을 꺼내 검사하는지 Node로 확인한다."""
+"""확장 프로그램의 요청 검사와 승인한 첨부 확인을 Node에서 검사한다."""
 
 import json
 import shutil
@@ -24,7 +24,7 @@ def results():
 
 def test_gemini_form_body_is_decoded_and_blocked(results):
     r = results["gemini_form"]
-    assert "홍길동 010-1234-5678" in r["checked"]  # % 인코딩과 JSON 속 JSON을 풀어서 봄
+    assert "홍길동 010-1234-5678" in r["checked"]
     assert not r["sent"] and r["blocked"]
 
 
@@ -38,9 +38,59 @@ def test_chatgpt_conversation_is_checked(results):
     assert "900101-1234567" in r["checked"] and not r["sent"]
 
 
-def test_chatgpt_raw_upload_blocked_masked_allowed(results):
-    assert results["chatgpt_raw_upload"]["blocked"] == ["raw-upload"]
-    assert results["chatgpt_masked_upload"]["sent"]
+@pytest.mark.parametrize("case", [
+    "chatgpt_raw_upload", "chatgpt_changed_file", "chatgpt_changed_name", "chatgpt_no_approval",
+])
+def test_unapproved_attachments_blocked(results, case):
+    assert results[case]["blocked"] == ["raw-upload"]
+    assert not results[case]["sent"]
+
+
+@pytest.mark.parametrize("case", [
+    "chatgpt_masked_upload", "chatgpt_blob_without_name", "chatgpt_request_blob", "chatgpt_request_multipart",
+])
+def test_approved_attachments_checked_by_hash(results, case):
+    r = results[case]
+    assert r["sent"] and not r["blocked"]
+    assert len(r["files"]) == 1
+    assert r["files"][0]["sha256"] == "31f04768f7d5ab2a9c5506b6eb8262aa92b6926d7b9a57319559cbc4b8ada0b3"
+
+
+@pytest.mark.parametrize("case", ["chatgpt_strict_upload", "native_check_failed", "native_check_invalid"])
+def test_attachment_or_text_send_fails_closed_on_host_rejection(results, case):
+    assert not results[case]["sent"]
+    assert results[case]["blocked"] == ["check-failed"]
+
+
+@pytest.mark.parametrize("case", ["uninspectable_upload", "unreadable_request"])
+def test_uninspectable_attachment_blocked(results, case):
+    assert not results[case]["sent"]
+    assert results[case]["blocked"] == ["unreadable-request"]
+
+
+@pytest.mark.parametrize(("case", "term"), [
+    ("json_fields", "password=123456"),
+    ("json_sensitive_key", "010-1234-5678"),
+    ("form_fields", "password=samplevalue"),
+])
+def test_json_and_form_keys_are_part_of_the_security_check(results, case, term):
+    assert not results[case]["sent"]
+    assert term in results[case]["checked"]
+
+
+@pytest.mark.parametrize("case", ["form_mutation", "xhr_form_mutation"])
+def test_only_checked_form_snapshot_can_be_uploaded(results, case):
+    assert results[case]["sent"]
+    assert results[case]["body"] == ["attachment"]
+
+
+def test_numeric_json_uses_exact_representation(results):
+    assert results["json_large_integer"]["sent"]
+    assert "serial=1234567890123456789" in results["json_large_integer"]["checked"]
+
+
+def test_aborted_xhr_cannot_upload_after_check(results):
+    assert not results["xhr_abort"]["sent"]
 
 
 def test_unrelated_site_not_checked(results):

@@ -39,6 +39,26 @@ def run(*args):
     subprocess.run([installed, *args], check=True, timeout=180)
 
 
+def test_protection(root, home):
+    terms = root / "terms.txt"
+    terms.write_text("시험전용별빛", encoding="utf-8")
+    run("config", "--strict-protection", "on", "--terms-file", terms)
+    blob = (home / "protection.bin").read_bytes()
+    assert "시험전용별빛".encode() not in blob
+    src = root / "protection.txt"
+    src.write_text("시험전용별빛\npassword = syntheticExampleOnly\n", encoding="utf-8-sig")
+    run("mask", src)
+    out = root / "protection.masked.txt"
+    text = out.read_text(encoding="utf-8-sig")
+    assert "[기밀_" in text and "[인증정보 삭제됨]" in text
+    assert "syntheticExampleOnly" not in text and "시험전용별빛" not in text
+    run("restore", out)
+    restored = (root / "protection.restored.txt").read_text(encoding="utf-8-sig")
+    assert "시험전용별빛" in restored and "syntheticExampleOnly" not in restored
+    run("config", "--strict-protection", "off")
+    print("Verified encrypted policy, secret deletion and confidential term restoration.", flush=True)
+
+
 def test_activity(root, home):
     from datetime import datetime
 
@@ -112,6 +132,7 @@ with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as temp:
         run("clip", "--restore")
         assert clipboard.get_text() == text
         test_activity(root, home)
+        test_protection(root, home)
         from PIL import Image, ImageDraw, ImageFont
         page = Image.new("RGB", (1600, 360), "white")
         font = ImageFont.truetype(str(Path(os.environ["SystemRoot"]) / "Fonts" / "arial.ttf"), 106)

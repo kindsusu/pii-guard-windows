@@ -14,7 +14,7 @@ import regex as re
 from presidio_analyzer import AnalyzerEngine
 
 from pii_guard import streaming
-from pii_guard.detector import detect
+from pii_guard.detector import detect, normalize_for_detection
 from pii_guard.documents import DOC_SUFFIXES
 from pii_guard.masking import (
     MaskStats,
@@ -25,7 +25,8 @@ from pii_guard.masking import (
     single_token_entry,
     text_chunks,
 )
-from pii_guard.tokens import TOKEN_RE, TokenMap
+from pii_guard.recognizers import CONFIDENTIAL, CONFIDENTIAL_LABEL, SECRET, SECRET_LABEL, ConfidentialTermRecognizer
+from pii_guard.tokens import SECRET_REDACTION, TOKEN_RE, TokenMap
 
 TEXT_SUFFIXES = {".txt", ".md", ".log", ".json", ".yaml", ".yml", ".xml", ".html", ".htm", ".sql"}
 TABLE_SUFFIXES = {".csv", ".tsv"}
@@ -46,6 +47,8 @@ FORMULA = object()  # 수식 칸 표시. 건드리지 않는다.
 
 # 머리글 → 그 열 전체에 적용할 유형
 _HEADER_RULES = [
+    (SECRET_LABEL, SECRET),
+    (CONFIDENTIAL_LABEL, CONFIDENTIAL),
     (r"(성명|이름|성함|사원명|직원명|고객|고객명|고객성명|계약자명?|예금주명?|담당자명?|임차인명?|운전자명?|대표자명?|대표|"
      r"수령인|수취인|신청자명?|신청인|작성자|명의자|입금자명?|대상자명?|대상|피보험자명?|보험계약자명?|보호자명?|보증인명?|"
      r"수신자|발신자|참석자|탑승자|동승자|예약자명?|대여자|차주|소유자명?|채무자명?|피해자명?|가해자명?|상대방|"
@@ -83,6 +86,9 @@ _NUMBER_ENTITIES = {
     "CREDIT_CARD", "KR_PASSPORT", "KR_BRN", "KR_HEALTH_INS",
 }
 # 숫자가 띄엄띄엄 섞인 차대번호와 VIN 라벨이 붙은 값도 검사한다.
+_PROTECTION_HINT = re.compile(
+    r"[:=：＝]|(?i:\bbearer\b)|\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|AKIA|ASIA|eyJ)|[\u00ad\u200b-\u200d\u2060\ufeff\uff01-\uff5e]"
+)
 _MAYBE_PII = re.compile(r"[가-힣]|\d{2,}|@|[A-HJ-NPR-Z0-9]{17}|(?i:\bVIN\b)")
 _LONG_NUMBER = re.compile(r"(?<![\w\[])\d[\d\- ]{8,}\d(?![\w\]])")
 
@@ -91,12 +97,12 @@ def header_entity(value: Any) -> str | None:
     """머리글 칸이면 그 열의 유형."""
     if not isinstance(value, str):
         return None
-    text = re.sub(r"[\s()\[\]:：*]", "", value)
+    text = re.sub(r"[\s()\[\]:：*]", "", normalize_for_detection(value)[0])
     text = re.sub(r"(?<=[가-힣A-Za-z])\d{1,2}$", "", text)  # 연락처1·연락처2 같은 번호 붙은 머리글
-    if not 1 < len(text) <= 12:
+    if not 1 < len(text) <= 80:
         return None
     for rx, entity in _HEADER_RULES:
-        if rx.match(text):
+        if (len(text) <= 12 or entity in (SECRET, CONFIDENTIAL)) and rx.match(text):
             return entity
     return None
 
@@ -129,6 +135,8 @@ def find_header(rows: list[list[Any]], max_scan: int = 20) -> tuple[int | None, 
 
 def _qualifies(entity: str, text: str) -> bool:
     """열 규칙으로 칸 전체를 바꿀 만한 값인지. 빈칸·"-"·"없음" 같은 값은 건너뛴다."""
+    if entity in (SECRET, CONFIDENTIAL):
+        return bool(text)
     if entity in _NUMBER_ENTITIES:
         return sum(ch.isdigit() for ch in text) >= 4
     if entity == "EMAIL_ADDRESS":
@@ -181,9 +189,13 @@ class _Masker:
         self.analyzer, self.tokens, self.report = analyzer, tokens, report
         self._use_cache = cache
         self._cache: dict[str, tuple[str, MaskStats]] = {}
+        self._term_rule = next(
+            (r for r in analyzer.registry.recognizers if isinstance(r, ConfidentialTermRecognizer)), None
+        ) if analyzer is not None else None
 
     def text(self, value: str, where: str) -> str:
-        if not _MAYBE_PII.search(value):
+        if not (_MAYBE_PII.search(value) or _PROTECTION_HINT.search(value)
+                or (self._term_rule and self._term_rule.matches(normalize_for_detection(value)[0]))):
             return value
         hit = self._cache.get(value)
         if hit is None:
@@ -219,11 +231,18 @@ class _Masker:
             for c, value in enumerate(row):
                 where = f"{sheet + ' ' if sheet else ''}{r + 1}행 {c + 1}열"
                 entity = colmap.get(c) if header_idx is not None and r > header_idx else None
-                new_row.append(self._cell(value, entity or beside.get(c), where))
+                side_entity = beside.get(c)
+                selected = SECRET if side_entity == SECRET else entity or side_entity
+                new_row.append(self._cell(value, selected, where))
             out.append(new_row)
         return out
 
     def _cell(self, value: Any, entity: str | None, where: str) -> Any:  # noqa: C901
+        if entity in (SECRET, CONFIDENTIAL) and value is FORMULA:
+            # 비밀로 지정한 수식은 참조에서 어떤 값을 읽는지 확인할 수 없으므로 제거한다.
+            return self.whole(SECRET, "")
+        if entity in (SECRET, CONFIDENTIAL) and isinstance(value, bool):
+            return self.whole(entity, str(value))
         if value is FORMULA or value is None or isinstance(value, bool):
             return value
         if isinstance(value, (int, float)):
@@ -236,13 +255,18 @@ class _Masker:
                     return self.whole(spans[0].entity, text, numeric=True)
             return value
         if not isinstance(value, str):
+            if entity in (SECRET, CONFIDENTIAL):
+                return self.whole(entity, str(value))
             if entity == "KR_BIRTH" and hasattr(value, "strftime"):  # 엑셀 날짜 칸의 생년월일
                 return self.whole(entity, value.strftime("%Y-%m-%d"))
             return value  # 그 밖의 날짜 등
         # 이미 가린 칸은 다른 매핑표에서 만든 토큰도 그대로 유지한다.
-        if TOKEN_RE.fullmatch(value.strip()):
+        if TOKEN_RE.fullmatch(value.strip()) or value.strip() == SECRET_REDACTION:
             return value
         if entity and _qualifies(entity, value.strip()):
+            if (entity != SECRET and _PROTECTION_HINT.search(value)
+                    and any(span.entity == SECRET for span in detect(self.analyzer, value))):
+                entity = SECRET
             return self.whole(entity, value)
         return self.text(value, where)
 

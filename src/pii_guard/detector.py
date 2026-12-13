@@ -17,10 +17,14 @@ from presidio_analyzer.predefined_recognizers import (
 )
 
 from pii_guard.recognizers import (
+    CONFIDENTIAL,
     LANG,
+    SECRET,
+    ConfidentialTermRecognizer,
     CorpRecognizer,
     CueValueRecognizer,
     CueNameRecognizer,
+    ProtectionRecognizer,
     RosterRecognizer,
     pattern_recognizers,
 )
@@ -48,12 +52,14 @@ def build_analyzer(
     model: str = DEFAULT_MODEL,
     use_cue_names: bool = True,
     use_ner: bool = False,
+    confidential_terms: tuple[str, ...] = (),
 ) -> AnalyzerEngine:
     """한국어 분석기를 만든다.
 
     :param roster: 명부 사전(직원·고객 등 보호할 이름). 없으면 이름은 단서·모델로만 찾는다.
     :param use_cue_names: 호칭·역할 단어 옆 이름 인식기를 켠다.
     :param use_ner: spaCy 개체명 인식 결과(PERSON)를 함께 쓴다.
+    :param confidential_terms: PC에서만 대조하는 사용자 지정 기밀 문구.
     """
     if use_ner:
         nlp_engine = NlpEngineProvider(
@@ -82,8 +88,12 @@ def build_analyzer(
         *pattern_recognizers(),
         CorpRecognizer(),
         CueValueRecognizer(),
+        ProtectionRecognizer(),
     ):
         registry.add_recognizer(recognizer)
+    terms = tuple(term for source in confidential_terms if (term := normalize_for_detection(source)[0].strip()))
+    if terms:
+        registry.add_recognizer(ConfidentialTermRecognizer(terms))
     if roster is not None:
         registry.add_recognizer(RosterRecognizer(roster))
     if use_cue_names:
@@ -139,19 +149,50 @@ def _inside_id(ranges: list[tuple[int, int]], start: int, end: int) -> bool:
     return any(s <= start and end <= e for s, e in ranges)
 
 
+def _outside_tokens(start: int, end: int, tokens: list[tuple[int, int]]):
+    """기존 토큰 사이의 원문 위치를 돌려준다."""
+    for token_start, token_end in tokens:
+        if token_start >= end:
+            break
+        if token_end <= start:
+            continue
+        if start < token_start:
+            yield start, token_start
+        start = max(start, token_end)
+    if start < end:
+        yield start, end
+
+
 def detect(analyzer: AnalyzerEngine, text: str, *, score_threshold: float = 0.3) -> list[Span]:
     """본문에서 개인정보 구간을 찾아 시작 위치 순으로 돌려준다. 위치는 원문 기준이다."""
     norm, origin = normalize_for_detection(text)
     results = analyzer.analyze(text=norm, language=LANG, score_threshold=score_threshold)
     ids = [m.span() for m in _ID_LIKE.finditer(norm)]
     # 이미 가명 토큰인 부분은 다시 잡지 않는다 (4자리 사번이 토큰 번호와 겹치는 경우 등)
-    from pii_guard.tokens import TOKEN_RE
+    from pii_guard.tokens import SECRET_REDACTION, TOKEN_RE
 
     tokens = [m.span() for m in TOKEN_RE.finditer(norm)]
-    spans = (
-        Span(origin[r.start], origin[r.end - 1] + 1, r.entity_type, r.score)
-        for r in results
-        if r.end > r.start and not _inside_id(ids, r.start, r.end)
-        and not any(s < r.end and r.start < e for s, e in tokens)
-    )
+    tokens.extend(m.span() for m in re.finditer(re.escape(SECRET_REDACTION), norm))
+    tokens.sort()
+    spans = []
+    for result in results:
+        start, end, entity = result.start, result.end, result.entity_type
+        if start >= end:
+            continue
+        if entity == CONFIDENTIAL:
+            # 기밀 라벨의 값에 기존 토큰과 새 원문이 섞이면 원문만 추가로 가린다.
+            for left, right in _outside_tokens(start, end, tokens):
+                while left < right and norm[left].isspace():
+                    left += 1
+                while left < right and norm[right - 1].isspace():
+                    right -= 1
+                if left < right:
+                    spans.append(Span(origin[left], origin[right - 1] + 1, entity, result.score))
+            continue
+        if entity == SECRET:
+            if _inside_id(tokens, start, end):
+                continue
+        elif _inside_id(ids, start, end) or any(s < end and start < e for s, e in tokens):
+            continue
+        spans.append(Span(origin[start], origin[end - 1] + 1, entity, result.score))
     return sorted(spans, key=lambda s: (s.start, -s.end))

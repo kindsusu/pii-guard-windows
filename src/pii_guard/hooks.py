@@ -114,8 +114,9 @@ class Guard:
         from pii_guard.tokens import TokenMap
 
         table = mask_pasted_table(self.analyzer, text, TokenMap())  # 버리는 매핑표: 건수만 본다
-        if table is not None and table[1]:
-            return Counter(table[1])
+        if table is not None:
+            text, counts = table
+            found.update(counts)
         for _, chunk in text_chunks(text):
             for span in merge_spans(detect(self.analyzer, chunk)):
                 found[PREFIX.get(span.entity, "정보")] += 1
@@ -149,7 +150,22 @@ class Guard:
                 if isinstance(v, list):
                     return [walk(x) for x in v]
                 if isinstance(v, dict):
-                    return {walk(k): walk(x) for k, x in v.items()}
+                    from pii_guard.files import header_entity
+
+                    result = {}
+                    for key, item in v.items():
+                        field = header_entity(key)
+                        if field == "SECRET" and item is not None and item != "":
+                            from pii_guard.tokens import SECRET_REDACTION
+                            result[walk(key)] = SECRET_REDACTION
+                            total[PREFIX["SECRET"]] += 1
+                        elif field == "CONFIDENTIAL" and isinstance(item, str) and item:
+                            kind = "SECRET" if self.find(item).get("인증정보") else field
+                            result[walk(key)] = tokens.token_for(kind, item)
+                            total[PREFIX[kind]] += 1
+                        else:
+                            result[walk(key)] = walk(item)
+                    return result
                 return v
 
             result = walk(value)
@@ -313,6 +329,7 @@ def _rules_signature(guard: Guard) -> str:
         except OSError:
             parts.append(f"{roster}|missing")
     parts.append(json.dumps(guard.config.get("strict_names", []), ensure_ascii=False))
+    parts.append(hashlib.sha256(json.dumps(guard.config.get("confidential_terms", ())).encode()).hexdigest())
     return "\n".join(parts)
 
 
@@ -466,7 +483,7 @@ def on_user_prompt(guard: Guard, event: dict) -> dict | None:
             remember_tokens(event, prompt)  # 사용자가 붙여넣은 가명 글의 토큰
             return None
         reason = (
-            f"입력한 글에 개인정보·차량정보로 보이는 값이 있어 보내지 않았습니다({_summary(found)}). "
+            f"입력한 글에 개인정보·차량정보·인증정보·기밀로 보이는 값이 있어 보내지 않았습니다({_summary(found)}). "
             "글을 복사한 뒤 'pii-guard clip'을 실행하면 클립보드 글이 가명으로 바뀝니다. 그 글을 붙여넣으십시오. "
             "파일은 경로만 알려 주면 Claude가 읽을 때 자동으로 가명 처리됩니다."
         )
@@ -508,7 +525,7 @@ def on_pre_tool(guard: Guard, event: dict) -> dict | None:
             if guard.is_protected(target) or guard.contains_protected(target):
                 raise Blocked("pii-guard 매핑표·명부가 들어 있는 폴더는 Claude가 검색할 수 없습니다. 작업 폴더를 따로 두십시오.")
             if found := guard.find(str(args.get("pattern") or "")):
-                raise Blocked(f"검색어에 개인정보·차량정보로 보이는 값이 있습니다({_summary(found)}). 가명 토큰으로 검색하십시오.")
+                raise Blocked(f"검색어에 개인정보·차량정보·인증정보·기밀로 보이는 값이 있습니다({_summary(found)}). 가명 토큰으로 검색하십시오.")
             return None  # 검색 결과의 개인정보는 PostToolUse에서 토큰으로 바뀐다
         if tool in {"Bash", "PowerShell"}:
             command = args.get("command") or ""
@@ -519,7 +536,7 @@ def on_pre_tool(guard: Guard, event: dict) -> dict | None:
             if guard.mentions_protected(checked):
                 raise Blocked("pii-guard 매핑표·명부를 열거나 복원하는 명령은 실행할 수 없습니다.")
             if found := guard.find(command):
-                raise Blocked(f"명령에 개인정보·차량정보로 보이는 값이 있습니다({_summary(found)}).")
+                raise Blocked(f"명령에 개인정보·차량정보·인증정보·기밀로 보이는 값이 있습니다({_summary(found)}).")
             if not _MASK_ONLY.match(command):
                 for path in _command_paths(command, cwd):
                     if inspect(guard, path) is not None:  # 검사만 한다. 사본은 만들지 않는다
@@ -538,7 +555,7 @@ def on_pre_tool(guard: Guard, event: dict) -> dict | None:
         if guard.mentions_protected(text):
             raise Blocked("pii-guard 매핑표·명부를 다루는 도구 호출은 막았습니다.")
         if found := guard.find(text):
-            raise Blocked(f"'{tool}'에 넘기는 값에 개인정보·차량정보로 보이는 값이 있습니다({_summary(found)}).")
+            raise Blocked(f"'{tool}'에 넘기는 값에 개인정보·차량정보·인증정보·기밀로 보이는 값이 있습니다({_summary(found)}).")
         return None
     except Blocked as blocked:
         guard.note(f"도구 {tool}", "차단", reason=str(blocked))
@@ -594,7 +611,7 @@ class _ScopedTokens:
 def on_post_tool(guard: Guard, event: dict) -> dict | None:
     tool = event.get("tool_name") or ""
     notes: list[str] = []
-    if tool in _WRITE_TOOLS:
+    if tool in _WRITE_TOOLS and not guard.config.get("strict_protection"):
         restored, skipped = _restore_written(event)
         if restored:
             guard.note("파일 쓰기", "실명 복원본", target=guard.label(restored))

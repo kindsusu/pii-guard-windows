@@ -1,12 +1,16 @@
-// 2차 방어(페이지 안에서 실행). claude.ai·ChatGPT·Gemini가 서버로 보내는 요청을 나가기 직전에 한 번 더 검사한다.
-// 글에 개인정보가 남아 있거나, 가명 처리하지 않은 파일을 올리려 하거나, 검사를 못 하면 요청을 막는다.
-// 요청 내용을 고치지는 않는다(검사 후 차단만). 가명 처리는 입력 단계(content.js)에서 한다.
+// 지원 사이트의 요청을 보내기 전에 본문과 승인된 가명 첨부를 확인한다.
+// 첨부 승인표와 PC 프로그램 연결은 별도의 브라우저 실행 환경(content.js)에 둔다.
 (() => {
-  // 다른 사이트로 가는 요청 중에서는 이 주소만 본다. claude.ai(같은 출처)로 가는 본문 있는 요청은 모두 본다.
-  // (프로젝트 지식·지침처럼 새로 생긴 주소로 글이 나가도 검사에서 빠지지 않게)
-  // claude.ai: completion·chat_conversations·convert_document / ChatGPT: backend-api·파일 저장소 / Gemini: content-push(파일 올리기)
   const WATCH = /completion|chat_conversations|upload|convert_document|\/files|\/api\/send|\/api\/upload|backend-api|oaiusercontent|content-push\.googleapis/i;
-  const MARK = ".masked";
+  const UPLOAD_PATH = /\/(?:files|upload|convert_document)(?:\/|$)/i;
+  const UPLOAD_HOST = /(?:^|\.)oaiusercontent\.com$|^content-push\.googleapis\.com$/i;
+  const MAX_FILE_BYTES = 5 * 1024 * 1024;
+  const MAX_BODY_BYTES = 21 * 1024 * 1024; // 20MiB 첨부와 폼 인코딩 여유
+  const MAX_FILE_COUNT = 16;
+  const MAX_TEXT_CHARS = 2 * 1024 * 1024;
+  const CHECK_FAILED = { code: "check-failed", message: "pii-guard 검사에 실패해 막았습니다." };
+  const UNREADABLE = { code: "unreadable-request", message: "pii-guard: 내용을 검사할 수 없는 요청이라 막았습니다." };
+
   document.addEventListener("pii-guard:probe", () => {
     document.dispatchEvent(new CustomEvent("pii-guard:ready"));
   });
@@ -20,74 +24,174 @@
     } catch {
       return;
     }
-    const done = waiting.get(res.id);
-    if (done) {
-      waiting.delete(res.id);
-      done(res);
-    }
+    const done = waiting.get(res?.id);
+    if (done) done(res);
   });
 
   function ask(text, files) {
     return new Promise((resolve) => {
       const id = ++seq;
-      waiting.set(id, resolve);
-      document.dispatchEvent(new CustomEvent("pii-guard:check", { detail: JSON.stringify({ id, text, files }) }));
-      setTimeout(() => {
-        if (waiting.delete(id)) resolve({ ok: false, error: "pii-guard 검사가 제때 끝나지 않아 막았습니다." });
+      const timeout = setTimeout(() => {
+        waiting.delete(id);
+        resolve({ ok: false, error: "pii-guard 검사가 제때 끝나지 않아 막았습니다." });
       }, 30000);
+      waiting.set(id, (result) => {
+        waiting.delete(id);
+        clearTimeout(timeout);
+        resolve(result);
+      });
+      document.dispatchEvent(new CustomEvent("pii-guard:check", { detail: JSON.stringify({ id, text, files }) }));
     });
   }
 
-  // 글 안에 다시 JSON이 든 경우(Gemini의 f.req 등)는 풀어서 본다
-  function nested(text) {
-    const t = text.trim();
-    if (t.length < 2 || !/^[[{"]/.test(t)) return undefined;
+  // Gemini f.req 등은 글 안에 다시 JSON을 넣기도 한다.
+  function parseJson(text) {
     try {
-      return JSON.parse(t);
+      return JSON.parse(text, (key, value, context) => {
+        // 정수 정밀도에 맞춰 반올림된 값 대신 실제 전송할 숫자 표기를 본다.
+        if (typeof value !== "number") return value;
+        if (context?.source !== undefined) return context.source;
+        if (Number.isSafeInteger(value)) return String(value);
+        throw new TypeError("숫자 원문을 읽을 수 없습니다.");
+      });
     } catch {
       return undefined;
     }
   }
 
-  function strings(value, out, depth = 0) {
-    if (typeof value === "string") {
-      const inner = depth < 6 ? nested(value) : undefined;
-      if (inner !== undefined && typeof inner !== "string") strings(inner, out, depth + 1);
-      else out.push(value);
+  function fields(value, add, key = "", depth = 0) {
+    if (depth > 64) throw new TypeError("중첩된 요청을 읽을 수 없습니다.");
+    if (Array.isArray(value)) {
+      for (const item of value) fields(item, add, key, depth + 1);
+    } else if (value && typeof value === "object") {
+      for (const [name, item] of Object.entries(value)) {
+        add(name);
+        fields(item, add, name, depth + 1);
+      }
+    } else if (typeof value === "string" || typeof value === "number") {
+      // 암호·기밀 표지처럼 필드와 값이 함께 있어야 하는 탐지 규칙을 적용한다.
+      const scalar = String(value);
+      add(key ? `${key}=${scalar}` : scalar);
+      if (typeof value === "string" && /^[\[{"]/.test(value.trimStart())) {
+        const nested = parseJson(value);
+        if (nested !== undefined) fields(nested, add, key, depth + 1);
+      }
     }
-    else if (Array.isArray(value)) value.forEach((v) => strings(v, out, depth));
-    else if (value && typeof value === "object") Object.values(value).forEach((v) => strings(v, out, depth));
-    return out;
   }
 
-  // 요청 본문에서 검사할 글과 파일 이름을 꺼낸다. 읽을 수 없는 본문이면 null(막음).
-  async function extract(body) {
-    if (body == null) return { text: "", files: [] };
-    if (typeof body === "string") {
-      try {
-        return { text: strings(JSON.parse(body), []).join("\n"), files: [] };
-      } catch {
-        // 폼 형식(a=1&b=2, Gemini 등)은 % 인코딩을 풀어서 본다
-        if (/^[\w.\-%]+=[^\s]*$/.test(body)) {
-          try {
-            return { text: strings([...new URLSearchParams(body).values()], []).join("\n"), files: [] };
-          } catch {}
-        }
-        return { text: body, files: [] };
-      }
+  async function fileFingerprint(blob, name = typeof blob.name === "string" ? blob.name : null) {
+    if (blob.size === 0 || blob.size > MAX_FILE_BYTES || (name !== null && (!name || name.length > 255))) {
+      throw new TypeError("첨부 파일을 검사할 수 없습니다.");
     }
-    if (body instanceof URLSearchParams) return { text: strings([...body.values()], []).join("\n"), files: [] };
+    const hash = await crypto.subtle.digest("SHA-256", await blob.arrayBuffer());
+    const sha256 = Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, "0")).join("");
+    return { name, size: blob.size, sha256 };
+  }
+
+  // 검사와 전송에 같은 사본을 쓴다. FormData와 URLSearchParams는 그동안 바뀔 수 있다.
+  function copyBody(body) {
     if (body instanceof FormData) {
-      const text = [];
-      const files = [];
-      for (const [, v] of body.entries()) {
-        if (typeof v === "string") strings(v, text);
-        else files.push(v.name || "(이름 없는 파일)");
-      }
-      return { text: text.join("\n"), files };
+      const copy = new FormData();
+      for (const [key, value] of body) copy.append(key, value);
+      return copy;
     }
-    if (body instanceof Blob) return { text: "", files: [body.name || "(이름 없는 파일)"] };
-    return null; // ArrayBuffer·스트림 등: 내용을 알 수 없다
+    return body instanceof URLSearchParams ? new URLSearchParams(body) : body;
+  }
+
+  async function inspectBody(body) {
+    const out = [], blobs = [];
+    let charCount = 0;
+    const add = (text) => {
+      charCount += text.length + 1;
+      if (charCount > MAX_TEXT_CHARS) throw new TypeError("요청 본문이 너무 깁니다.");
+      out.push(text);
+    };
+    if (typeof body === "string") {
+      if (body.length > MAX_TEXT_CHARS) throw new TypeError("요청 본문이 너무 깁니다.");
+      const json = parseJson(body);
+      if (json !== undefined) fields(json, add);
+      else if (/^[\w.\-%]+=[^\s]*$/.test(body)) body = new URLSearchParams(body);
+      else add(body);
+    }
+    if (body instanceof URLSearchParams || body instanceof FormData) {
+      for (const [key, value] of body) {
+        add(key);
+        if (typeof value === "string") fields(value, add, key);
+        else blobs.push([value]);
+      }
+    } else if (body instanceof Blob) {
+      blobs.push([body]);
+    } else if (body != null && typeof body !== "string") {
+      return null; // ArrayBuffer·스트림·Document 등 출처와 형식을 확인할 수 없는 본문
+    }
+    return inspectParts(out, blobs);
+  }
+
+  async function inspectParts(out, blobs) {
+    const text = out.join("\n");
+    if (text.length > MAX_TEXT_CHARS || blobs.length > MAX_FILE_COUNT ||
+        blobs.reduce((total, [blob]) => total + blob.size, 0) > MAX_BODY_BYTES - 1024 * 1024) return null;
+    const files = [];
+    for (const [blob, name] of blobs) files.push(await fileFingerprint(blob, name));
+    return { text, files };
+  }
+
+  async function readRequestBody(request) {
+    const reader = request.clone().body.getReader();
+    const chunks = [];
+    let size = 0;
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > MAX_BODY_BYTES) throw new TypeError("요청 본문이 너무 큽니다.");
+        chunks.push(value);
+      }
+    } catch (error) {
+      // 원래 요청 쪽의 스트림이 소비되기 전에 복제본의 취소를 기다리면 멈출 수 있다.
+      void reader.cancel().catch(() => {});
+      throw error;
+    } finally {
+      reader.releaseLock();
+    }
+    const data = new Uint8Array(size);
+    let pos = 0;
+    for (const chunk of chunks) {
+      data.set(chunk, pos);
+      pos += chunk.byteLength;
+    }
+    return data;
+  }
+
+  async function inspectRequest(request, originalBody) {
+    if (!request.body) return inspectBody(null);
+    if (originalBody != null && !(typeof originalBody === "string" || originalBody instanceof Blob ||
+        originalBody instanceof FormData || originalBody instanceof URLSearchParams)) return null;
+    const type = request.headers.get("Content-Type") || "";
+    const mime = type.split(";", 1)[0].trim().toLowerCase();
+    const data = await readRequestBody(request);
+    if (originalBody instanceof Blob) {
+      const name = typeof originalBody.name === "string" ? originalBody.name : null;
+      return inspectParts([], [[new Blob([data]), name]]);
+    }
+    if (mime === "multipart/form-data") {
+      const response = new Response(data, { headers: { "Content-Type": type } });
+      return inspectBody(await response.formData());
+    }
+    if (originalBody instanceof FormData) return null;
+    const { hostname, pathname } = new URL(request.url);
+    const possibleUpload = UPLOAD_HOST.test(hostname) || UPLOAD_PATH.test(pathname);
+    if (mime === "application/octet-stream" || (!mime && originalBody == null) ||
+        (possibleUpload && mime.startsWith("text/"))) {
+      return inspectParts([], [[new Blob([data]), null]]);
+    }
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(data);
+    if (mime === "application/x-www-form-urlencoded") return inspectBody(new URLSearchParams(text));
+    if (!mime || mime.startsWith("text/") || /^application\/(?:[\w.+-]+\+)?json$/.test(mime)) {
+      return inspectBody(text);
+    }
+    return null;
   }
 
   function watched(url) {
@@ -95,20 +199,27 @@
       const u = new URL(url, location.href);
       return u.origin === location.origin || WATCH.test(u.href);
     } catch {
-      return true; // 주소를 해석하지 못하면 검사한다
+      return true;
     }
   }
 
-  async function verdict(url, method, body) {
-    if (!/^(POST|PUT|PATCH)$/i.test(method || "GET") || !watched(url)) return null;
-    const parts = await extract(body);
-    if (parts === null) return { code: "unreadable-request", message: "pii-guard: 내용을 검사할 수 없는 요청이라 막았습니다." };
-    const raw = parts.files.filter((name) => !name.includes(MARK));
-    if (raw.length) return { code: "raw-upload", message: "pii-guard: 가명 처리하지 않은 파일은 올릴 수 없어 막았습니다. 파일을 다시 끌어다 놓거나 선택하십시오." };
-    if (!parts.text.trim()) return null;
+  function needsCheck(url, method) {
+    return /^(POST|PUT|PATCH)$/i.test(method) && watched(url);
+  }
+
+  async function verdict(parts) {
+    if (parts === null) return UNREADABLE;
+    if (!parts.files.length && !parts.text.trim()) return null;
     const res = await ask(parts.text, parts.files);
-    if (!res.ok) return { code: "check-failed", message: res.error || "pii-guard 검사에 실패해 막았습니다." };
-    if (res.total > 0) return { code: "", message: `pii-guard: 보내려는 글에 개인정보 ${res.total}건이 남아 있어 막았습니다. 입력창에서 Enter를 다시 눌러 가명으로 바꾸십시오.` }; // 기록은 PC 쪽 재검사가 남김
+    if (res.ok !== true || !Number.isSafeInteger(res.total) || res.total < 0) {
+      return {
+        code: res.code === "raw-upload" ? "raw-upload" : CHECK_FAILED.code,
+        message: typeof res.error === "string" && res.error || CHECK_FAILED.message,
+      };
+    }
+    if (res.total > 0) {
+      return { code: "", message: `pii-guard: 보내려는 내용에 보호할 항목 ${res.total}건이 남아 있어 막았습니다.` };
+    }
     return null;
   }
 
@@ -118,48 +229,75 @@
 
   const originalFetch = window.fetch;
   window.fetch = async function (input, init) {
-    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-    const method = (init && init.method) || (input instanceof Request ? input.method : "GET");
-    let body = init && "body" in init ? init.body : undefined;
-    let problem = null;
-    if (body === undefined && input instanceof Request && !/^(GET|HEAD)$/i.test(input.method)) {
-      // Request에 담긴 본문: 파일 올리기(multipart)는 파일 단위로, 나머지는 글로 읽는다
-      try {
-        const type = input.headers.get("content-type") || "";
-        body = /multipart\/form-data/i.test(type) ? await input.clone().formData() : await input.clone().text();
-      } catch {
-        problem = { code: "unreadable-request", message: "pii-guard: 내용을 검사할 수 없는 요청이라 막았습니다." };
-      }
+    const url = input instanceof Request ? input.url : String(input);
+    const options = init == null ? undefined : { ...init };
+    const method = options?.method ?? (input instanceof Request ? input.method : "GET");
+    if (!needsCheck(url, method)) return originalFetch.call(this, input, options);
+    let request;
+    let problem;
+    try {
+      request = new Request(input, options);
+      problem = await verdict(await inspectRequest(request, options?.body));
+    } catch {
+      problem = UNREADABLE;
     }
-    problem = problem || (await verdict(url, method, body));
     if (problem) {
       report(problem);
       throw new TypeError(problem.message);
     }
-    return originalFetch.call(this, input, init);
+    return originalFetch.call(this, request);
   };
 
-  const open = XMLHttpRequest.prototype.open;
-  const send = XMLHttpRequest.prototype.send;
-  XMLHttpRequest.prototype.open = function (method, url, ...rest) {
-    this.__piiGuard = { method, url: String(url) };
-    return open.call(this, method, url, ...rest);
+  const xhrs = new WeakMap();
+  const xhr = XMLHttpRequest.prototype;
+  const open = xhr.open;
+  const send = xhr.send;
+  const abort = xhr.abort;
+  const setRequestHeader = xhr.setRequestHeader;
+  xhr.open = function (method, url, ...rest) {
+    const info = { method: String(method), url: String(url), synchronous: rest[0] === false, pending: false };
+    xhrs.set(this, info);
+    try {
+      return open.call(this, info.method, info.url, ...rest);
+    } catch (error) {
+      if (xhrs.get(this) === info) xhrs.delete(this);
+      throw error;
+    }
   };
-  XMLHttpRequest.prototype.send = function (body) {
-    const info = this.__piiGuard || {};
-    verdict(info.url || "", info.method, body)
-      .catch(() => ({ code: "check-failed", message: "pii-guard 검사에 실패해 막았습니다." }))
-      .then((problem) => {
-        if (problem) {
-          report(problem);
-          this.dispatchEvent(new ProgressEvent("error"));
-          return;
-        }
-        send.call(this, body);
-      });
+  xhr.abort = function () {
+    xhrs.delete(this);
+    return abort.call(this);
+  };
+  xhr.setRequestHeader = function (...args) {
+    if (xhrs.get(this)?.pending) throw new DOMException("요청을 검사하고 있습니다.", "InvalidStateError");
+    return setRequestHeader.apply(this, args);
+  };
+  xhr.send = function (body) {
+    const info = xhrs.get(this);
+    if (!info || !needsCheck(info.url, info.method)) return send.call(this, body);
+    if (info.pending) throw new DOMException("요청을 검사하고 있습니다.", "InvalidStateError");
+    if (info.synchronous) {
+      report(UNREADABLE);
+      throw new TypeError(UNREADABLE.message);
+    }
+    info.pending = true;
+    const snapshot = copyBody(body);
+    const inspect = async () => verdict(await inspectBody(snapshot));
+    inspect().catch(() => UNREADABLE).then((problem) => {
+      // 검사 중 open/abort가 호출된 요청은 보낼 수 없다.
+      if (xhrs.get(this) !== info) return;
+      if (problem) {
+        report(problem);
+        this.dispatchEvent(new ProgressEvent("error"));
+        return;
+      }
+      send.call(this, snapshot);
+    }).catch(() => {
+      report(CHECK_FAILED);
+      this.dispatchEvent(new ProgressEvent("error"));
+    });
   };
 
-  // sendBeacon: 결과를 기다릴 수 없으므로 claude.ai로 가는 본문 있는 신호는 보내지 않는다(화면 기록 등).
   if (navigator.sendBeacon) {
     const beacon = navigator.sendBeacon.bind(navigator);
     navigator.sendBeacon = function (url, data) {
