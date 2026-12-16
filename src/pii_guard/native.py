@@ -32,6 +32,10 @@ PROTOCOL = 195
 MAX_MESSAGE_BYTES = 10 * 1024 * 1024  # 5MiB 첨부의 base64 변환 크기 포함
 # extension/manifest.json 의 key 로 정해지는 확장 프로그램 ID (압축 풀린 상태로 설치해도 같다)
 DEFAULT_EXTENSION_ID = "monogofkccggcmdcldncplihpcenmiim"
+# 스토어 서명 키는 개발판과 다르다. 연결 허용과 관리자 강제 설치 정책은 별개다.
+CHROME_STORE_ID = "cbgnbnkcajfegcacinppmajoebdfploc"
+EDGE_STORE_ID = "feckhiejbgkfnoeikdjeijeoeeganfbh"
+DEFAULT_EXTENSION_IDS = (DEFAULT_EXTENSION_ID, CHROME_STORE_ID, EDGE_STORE_ID)
 PIECE = 700_000  # 1MB 제한 안쪽
 MAX_FILE_BYTES = 5 * 1024 * 1024
 _DATA_OPS = {"diagnose", "check", "inspect_reply", "mask_file", "mask_text", "restore_text"}

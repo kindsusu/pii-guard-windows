@@ -22,7 +22,7 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-from pii_guard.native import DEFAULT_EXTENSION_ID, HOST_NAME
+from pii_guard.native import DEFAULT_EXTENSION_IDS, HOST_NAME
 
 CHROME_UPDATE = "https://clients2.google.com/service/update2/crx"
 EDGE_UPDATE = "https://edge.microsoft.com/extensionwebstorebase/v1/crx"
@@ -270,7 +270,7 @@ def install() -> int:
     except SettingsError as exc:
         print(f"  훅 설정 실패: {exc}", file=sys.stderr)
         return 1
-    ids = [DEFAULT_EXTENSION_ID, settings["chrome_확장_ID"], settings["edge_확장_ID"]]
+    ids = [*DEFAULT_EXTENSION_IDS, settings["chrome_확장_ID"], settings["edge_확장_ID"]]
     register_native(dst, ids)
     if getattr(sys, "frozen", False):
         from pii_guard.shell import register
@@ -283,7 +283,7 @@ def install() -> int:
     if done:
         print(f"5/5 확장 프로그램 자동 설치 정책 등록: {', '.join(done)} (브라우저를 다시 열면 설치됨)")
     else:
-        print("5/5 스토어 확장 프로그램 ID가 없어 자동 설치는 건너뜀. 확장 프로그램은 직접 불러와야 함")
+        print("5/5 Chrome·Edge 스토어 연결 허용. 자동 설치 정책 없음. 브라우저에서 직접 설치하세요.")
     print("설치 완료. Claude Code와 브라우저를 다시 시작하십시오.")
     return 0
 

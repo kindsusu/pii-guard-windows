@@ -47,6 +47,9 @@ Source: "..\dist\pii-guard\시작.cmd"; DestDir: "{app}"; Flags: ignoreversion
 [Icons]
 Name: "{commonprograms}\PII Guard"; Filename: "{app}\pii-guard.exe"; Parameters: "desktop"; WorkingDir: "{app}"
 
+Name: "{commonprograms}\PII Guard\Chrome - PII Guard"; Filename: "https://chromewebstore.google.com/detail/pii-guard/cbgnbnkcajfegcacinppmajoebdfploc"
+Name: "{commonprograms}\PII Guard\Edge - PII Guard"; Filename: "https://microsoftedge.microsoft.com/addons/detail/pii-guard/feckhiejbgkfnoeikdjeijeoeeganfbh"
+
 [UninstallDelete]
 Type: files; Name: "{app}\native\pii_guard.native.json"
 Type: files; Name: "{app}\native\pii-guard-native.bat"

@@ -1,6 +1,7 @@
 """설치·제거. 관리자 권한 없이 시험하려고 경로와 레지스트리 위치를 시험용으로 바꾼다."""
 
 import json
+from pathlib import Path
 import winreg
 
 import pytest
@@ -110,6 +111,25 @@ def test_install_and_uninstall(env):
     with pytest.raises(FileNotFoundError):
         _values(TEST_KEY + r"\Chrome\NativeMessagingHosts\pii_guard.native")
     assert load_config()["rosters"] == []
+
+
+def test_store_registration_on_upgrade_without_forcing_policy(env):
+    bundle = env / "bundle"
+    settings = bundle / setup.SETTINGS_NAME
+    previous = json.dumps({"명부": "", "chrome_확장_ID": "", "edge_확장_ID": ""})
+    settings.write_text(previous, encoding="utf-8")
+    assert setup.install() == 0
+    assert (setup.target_dir() / setup.SETTINGS_NAME).read_text(encoding="utf-8") == previous
+    for sub in setup._NATIVE_KEYS:
+        file = _values(sub + "\\" + setup.HOST_NAME)[""]
+        origins = json.loads(Path(file).read_text(encoding="utf-8"))["allowed_origins"]
+        assert sorted(origins) == sorted([
+            "chrome-extension://monogofkccggcmdcldncplihpcenmiim/",
+            "chrome-extension://cbgnbnkcajfegcacinppmajoebdfploc/",
+            "chrome-extension://feckhiejbgkfnoeikdjeijeoeeganfbh/",
+        ])
+    assert _values(TEST_KEY + r"\Chrome\Forcelist") == {"1": "c" * 32 + ";" + setup.CHROME_UPDATE}
+    assert setup.uninstall() == 0
 
 
 def test_uninstall_removes_file_when_only_ours(env):

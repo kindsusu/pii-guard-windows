@@ -524,7 +524,7 @@ def cmd_setup(args) -> int:
 def cmd_native_install(args) -> int:
     from pii_guard import native
 
-    ids = args.extension_id or [native.DEFAULT_EXTENSION_ID]
+    ids = args.extension_id or list(native.DEFAULT_EXTENSION_IDS)
     manifest = native.install(ids, uninstall=args.uninstall)
     if args.uninstall:
         print("브라우저 연결을 해제함 (Chrome·Edge)")

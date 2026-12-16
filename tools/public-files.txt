@@ -92,6 +92,7 @@ tools/kordoc/package.json
 tools/korean_ocr_smoke.py
 tools/public-files.txt
 tools/public_check.py
+tools/store_browser_smoke.py
 tools/store_package.py
 tools/test_installer.ps1
 tools/verify_published_update.py
