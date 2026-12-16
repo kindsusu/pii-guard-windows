@@ -671,7 +671,7 @@ def main(argv: list[str] | None = None) -> int:
     p.set_defaults(func=cmd_setup)
 
     p = sub.add_parser("native-install", help="브라우저 확장 프로그램과의 연결을 이 PC에 등록한다")
-    p.add_argument("--extension-id", action="append", metavar="ID", help="허용할 확장 프로그램 ID (기본: 시제품 ID)")
+    p.add_argument("--extension-id", action="append", metavar="ID", help="허용할 확장 프로그램 ID (기본: Chrome·Edge 스토어판과 동봉판, 지정 시 해당 ID만 허용)")
     p.add_argument("--uninstall", action="store_true", help="등록을 해제한다")
     p.set_defaults(func=cmd_native_install)
 

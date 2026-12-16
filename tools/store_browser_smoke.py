@@ -68,14 +68,16 @@ def exercise(context, extension_id, version):
         const masked = await call({op: 'mask_text', text});
         if (!masked.ok || !masked.text) throw Error('Masking failed');
         const after = await call({op: 'check', text: masked.text});
+        const file = await call({op: 'mask_file', name: 'sample.txt', data: btoa(text)});
         const denied = await call({op: 'restore_text', text: masked.text});
         return [ping.version, checked.ok && checked.total === 1,
                 masked.text.includes('[전화_') && !masked.text.includes(text),
-                after.ok && after.total === 0, denied.ok === false && !denied.text];
+                after.ok && after.total === 0, denied.ok === false && !denied.text,
+                file.ok && file.preview.includes('[전화_') && !atob(file.data).includes(text)];
     }""")
-    assert result == [version, True, True, True, True], result
+    assert result == [version, True, True, True, True, True], result
     print(f"Store worker -> installed host {version}: ping, detection, masking, recheck, "
-          "unapproved restore denial passed.", flush=True)
+          "unapproved restore denial, text file masking passed.", flush=True)
 
 
 def main(channel):
@@ -102,7 +104,7 @@ def main(channel):
                                                  "--disable-component-extensions-with-background-pages"],
                         )
                         try:
-                            print(f"Running {channel} {ctx.browser.version}", flush=True)
+                            print(f"Running {channel}", ctx.pages[0].evaluate("navigator.userAgent"), flush=True)
                             exercise(ctx, extension_id, version)
                         finally:
                             ctx.close()

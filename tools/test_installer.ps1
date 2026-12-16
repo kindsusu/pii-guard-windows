@@ -28,10 +28,10 @@ function Confirm-InstalledVersion([string]$Expected) {
     & $python tools\verify_published_update.py --check-installed $Expected
     if ($LASTEXITCODE) { throw "Unexpected installed version" }
 }
-$old = Join-Path $env:RUNNER_TEMP 'PII-Guard-Setup-1.9.0.exe'
+$old = Join-Path $env:RUNNER_TEMP 'PII-Guard-Setup-1.9.5.exe'
 if ($env:CHECK_PREVIOUS_RELEASE -eq 'true') {
-    Invoke-WebRequest -Uri 'https://github.com/kindsusu/pii-guard-windows/releases/download/v1.9.0/PII-Guard-Setup-1.9.0.exe' -OutFile $old
-    if ((Get-FileHash $old).Hash -ne 'b010fbe7d332af709a6244cd1b01d26b7ec5aa67aa569c9f027ef0f01cafc057') {
+    Invoke-WebRequest -Uri 'https://github.com/kindsusu/pii-guard-windows/releases/download/v1.9.5/PII-Guard-Setup-1.9.5.exe' -OutFile $old
+    if ((Get-FileHash $old).Hash -ne 'e8c922387498f41af0d12b426d6ef77225812be3a95f69d8fb0a6ea90c3fae68') {
         throw "Previous installer digest mismatch"
     }
 }
@@ -68,7 +68,9 @@ if ((Test-Path $exe) -or (Test-Path $managed) -or (Get-FileHash $map).Hash -ne $
 if ($env:CHECK_PREVIOUS_RELEASE -eq 'true') {
     $env:PII_GUARD_HOME = Join-Path $env:RUNNER_TEMP 'previous-installer-profile'
     Invoke-Installer $old
-    Confirm-InstalledVersion '1.9.0'
+    Confirm-InstalledVersion '1.9.5'
+    $settings = Join-Path $folder '설정.json'
+    $settingsHash = (Get-FileHash $settings).Hash
     & $exe config --strict-protection on
     if ($LASTEXITCODE) { throw "Could not enable strict protection" }
     $policy = Join-Path $env:PII_GUARD_HOME 'protection.bin'
@@ -79,6 +81,12 @@ if ($env:CHECK_PREVIOUS_RELEASE -eq 'true') {
     if ($LASTEXITCODE) { throw "Previous installer mask failed" }
     Invoke-Installer $file
     Confirm-InstalledVersion $version
+    if ((Get-FileHash $settings).Hash -ne $settingsHash) { throw "Installer overwrote existing settings" }
+    $origins = (Get-Content (Join-Path $folder 'native\pii_guard.native.json') -Raw | ConvertFrom-Json).allowed_origins
+    foreach ($id in @('cbgnbnkcajfegcacinppmajoebdfploc', 'feckhiejbgkfnoeikdjeijeoeeganfbh')) {
+        if ($origins -cnotcontains "chrome-extension://$id/") { throw "Store origin missing after upgrade" }
+    }
+    Write-Host "Both store origins added with existing settings intact."
     & $exe restore (Join-Path $env:RUNNER_TEMP 'previous.masked.txt')
     if ($LASTEXITCODE) { throw "Previous installer upgrade restore failed" }
     if ((Get-FileHash (Join-Path $env:RUNNER_TEMP 'previous.restored.txt')).Hash -ne (Get-FileHash $previousInput).Hash) {
@@ -90,7 +98,7 @@ if ($env:CHECK_PREVIOUS_RELEASE -eq 'true') {
     & $exe log --verify
     if ($LASTEXITCODE) { throw "Audit verification after upgrade failed" }
     Invoke-Installer (Join-Path $folder 'unins000.exe')
-    Write-Host "Verified upgrade from published 1.9.0 installer to $version including original token restoration."
+    Write-Host "Verified upgrade from published 1.9.5 installer to $version including original token restoration."
 }
 Write-Host "Installer verification complete. Install, reinstall, restore, uninstall, retained map."
 (Get-FileHash $file -Algorithm SHA256).Hash
