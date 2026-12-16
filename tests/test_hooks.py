@@ -484,3 +484,17 @@ def test_labeled_csv_is_read_through_masked_copy(guard, work):
     data.write_text("고객,차종\n가나다,쏘나타\n", encoding="utf-8")
     view = redirected(handle(pre("Read", file_path=str(data)), guard))
     assert view is not None and "가나다" not in view.read_text(encoding="utf-8")
+
+
+def test_denials_omit_file_names_and_custom_tool_names(guard, work):
+    from pii_guard import audit
+
+    path = work / "synthetic-private-title.zip"
+    path.write_bytes(b"synthetic")
+    tool = "custom_synthetic_tool_name"
+    for event in [pre("Read", file_path=str(path)), pre(tool, message="010-1234-5678")]:
+        result = handle(event, guard)
+        assert denied(result)
+        assert "다시 시도" in result["hookSpecificOutput"]["permissionDecisionReason"]
+        no_values(result, path.name, tool, "010-1234-5678")
+    no_values(audit.read(), path.name, tool, "010-1234-5678")

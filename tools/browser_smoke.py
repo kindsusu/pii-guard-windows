@@ -203,10 +203,42 @@ class ReviewPanel:
         self.wait_for(lambda: self.dialog() is None, f"{action} dialog closing")
 
 
+def verify_background_blocks(page, panel, receiver, site):
+    # Simulate background requests without opening a real account or sending data.
+    counts = page.evaluate("""async path => {
+      history.pushState({}, "", "/fixture?screen=settings");
+      let blocked = 0;
+      for (let n = 0; n < 12; n++) {
+        try { await fetch(path, {method:"POST", body:new Uint8Array([0, 1])}); }
+        catch { blocked++; }
+      }
+      const ac = new AbortController();
+      ac.abort();
+      let cancelled = false;
+      try { await fetch(path, {method:"POST", body:new Uint8Array([1]), signal:ac.signal}); }
+      catch (error) { cancelled = error.name === "AbortError"; }
+      return [blocked, cancelled];
+    }""", site.message_path)
+    assert counts == [12, True] and not receiver.requests
+
+    def text_of(cls):
+        node = panel.node(lambda item: cls in attrs(item).get("class", "").split())
+        return content(node) if node else ""
+
+    panel.wait_for(lambda: "12건" in text_of("request-status"), "single background block counter")
+    assert "검사할 수 없는 요청" in text_of("request-status") and not text_of("notes")
+    page.evaluate('history.pushState({}, "", "/fixture?screen=payment")')
+    panel.wait_for(lambda: not text_of("request-status"), "reset after navigation")
+    assert not receiver.requests
+    print("Verified 12 blocked background requests, no toast stack, abort and navigation reset.", flush=True)
+
+
 def verify_prompts(context, page, receiver, site):
     page.goto(f"{site.origin}/fixture")
     panel = ReviewPanel(context, page)
     panel.wait_for(lambda: "pii-guard 연결됨" in panel.state(), f"{site.name} connection")
+    if site.name == "ChatGPT":
+        verify_background_blocks(page, panel, receiver, site)
     editor = page.locator("[contenteditable=true]")
     editor.fill(f"연락처 {FAKE_PHONE}")
     page.get_by_role("button", name="Send message").click()

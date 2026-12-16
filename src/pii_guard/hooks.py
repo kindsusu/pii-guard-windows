@@ -269,6 +269,10 @@ class Blocked(Exception):
     """이 파일은 Claude에 보낼 수 없음. 메시지에 원래 값은 없다."""
 
 
+class _UseMaskedCopy(Blocked):
+    """호출한 도구에만 가명 사본 위치를 안내하고 차단 기록에는 위치를 남기지 않는다."""
+
+
 def _is_restored(path: Path) -> bool:
     return ".restored" in path.name.lower()
 
@@ -276,29 +280,28 @@ def _is_restored(path: Path) -> bool:
 def inspect(guard: Guard, path: Path) -> str | None:
     """파일을 그대로 보내도 되는지 본다(만들지 않음). None=그대로, "view"=가명 사본 필요. 안 되면 Blocked."""
     if guard.is_protected(path):
-        raise Blocked("pii-guard 매핑표·명부 폴더의 파일은 Claude가 읽을 수 없습니다.")
+        raise Blocked("매핑표·명부 등 보호 폴더의 파일은 읽을 수 없습니다. 별도 작업 폴더의 문서로 다시 시도하세요.")
     if not path.is_file() or guard.is_view(path):  # 가명 사본 폴더의 파일은 이미 가명 처리된 것
         return None
-    name = guard.label(path)
     if _is_restored(path):
-        raise Blocked(f"'{name}'은(는) 실명으로 복원한 파일이라 Claude에 보낼 수 없습니다. 가명본을 쓰십시오.")
+        raise Blocked("실명 복원본은 보낼 수 없습니다. 가명본을 선택해 다시 시도하세요.")
     suffix = path.suffix.lower()
     if suffix in UNSCANNABLE:
-        raise Blocked(f"'{name}'은(는) 글을 꺼낼 수 없는 형식(그림·압축 등)이라 Claude에 보낼 수 없습니다.")
+        raise Blocked("그림·압축 등 검사할 수 없는 형식은 차단했습니다. 필요한 글만 추출해 가명 처리한 뒤 다시 시도하세요.")
     try:
         size = path.stat().st_size
     except OSError:
-        raise Blocked(f"'{name}'을(를) 검사하려고 열지 못해 막았습니다.") from None
+        raise Blocked("검사할 파일을 열지 못했습니다. 파일 위치와 읽기 권한을 확인한 뒤 다시 시도하세요.") from None
     if size > MAX_SCAN_BYTES:
-        raise Blocked(f"'{name}'은(는) 너무 커서 가명 처리를 하지 못했습니다. 필요한 부분만 나눠 주십시오.")
+        raise Blocked("파일이 너무 커서 가명 처리하지 못했습니다. 필요한 부분만 나눠 다시 시도하세요.")
     if suffix in DOC_SUFFIXES or suffix == ".xlsx":
         return "view"
     try:
         text = _decode(path.read_bytes())
     except OSError:
-        raise Blocked(f"'{name}'을(를) 검사하려고 열지 못해 막았습니다.") from None
+        raise Blocked("검사할 파일을 열지 못했습니다. 파일 위치와 읽기 권한을 확인한 뒤 다시 시도하세요.") from None
     if text is None:
-        raise Blocked(f"'{name}'은(는) 글로 읽히지 않는 파일이라 Claude에 보낼 수 없습니다.")
+        raise Blocked("파일을 글로 읽을 수 없어 차단했습니다. 텍스트로 변환한 뒤 다시 시도하세요.")
     from pii_guard.files import has_labeled_table
 
     if has_labeled_table(text, suffix):  # 성명·연락처 같은 열·행이 있는 표는 칸 단위로 가린 사본을 쓴다
@@ -381,8 +384,8 @@ def _make_view(guard: Guard, src: Path, stem: str | None = None) -> Path:
         os.replace(tmp, view)  # 다 쓴 뒤에 바꿔 끼워 반쪽 사본을 읽는 일이 없게 한다
     except Blocked:
         raise
-    except Exception as exc:  # kordoc 없음·문서 손상 등
-        raise Blocked(f"'{guard.label(src)}'을(를) 가명 처리하지 못해 막았습니다({type(exc).__name__}).") from None
+    except Exception:  # kordoc 없음·문서 손상 등
+        raise Blocked("문서를 가명 처리하지 못했습니다. 문서 상태와 변환 도구를 점검한 뒤 다시 시도하세요.") from None
     finally:
         tmp.unlink(missing_ok=True)
         side.unlink(missing_ok=True)
@@ -421,7 +424,7 @@ def _command_paths(command: str, cwd: Path) -> list[Path]:
                 if any(ch in cand for ch in "*?["):
                     matches = [m for m in base.parent.glob(base.name) if m.is_file()]
                     if len(matches) > _MAX_GLOB:
-                        raise Blocked(f"'{cand}'에 해당하는 파일이 너무 많아 검사하지 못했습니다. 파일을 좁혀 주십시오.")
+                        raise Blocked("대상 파일이 너무 많아 검사하지 못했습니다. 범위를 좁혀 다시 시도하세요.")
                     paths += matches
                 elif base.is_file():
                     paths.append(base)
@@ -502,7 +505,7 @@ def on_pre_tool(guard: Guard, event: dict) -> dict | None:
             raw = args.get(key) or ""
             tokened = bool(TOKEN_RE.search(raw))
             if guard.is_protected(_resolve(raw, cwd)):
-                raise Blocked("pii-guard 매핑표·명부 폴더의 파일은 Claude가 읽을 수 없습니다.")
+                raise Blocked("매핑표·명부 등 보호 폴더의 파일은 읽을 수 없습니다. 별도 작업 폴더의 문서로 다시 시도하세요.")
             path = _resolve_tokens(raw, cwd) if tokened else _resolve(raw, cwd)
             # 토큰이 든 경로는 실명 경로를 Claude에 돌려주지 않도록 언제나 가명 사본으로 연다
             view = plan_read(guard, path, force=tokened, stem=Path(raw).stem if tokened else None)
@@ -510,12 +513,12 @@ def on_pre_tool(guard: Guard, event: dict) -> dict | None:
                 return None
             guard.note("파일 읽기", "가명 사본", target=view.name)
             if guard.agent == "codex":  # Codex에는 파일 읽기 도구가 없다(명령으로 읽음). 막고 사본 위치를 알려 준다
-                raise Blocked(_use_view(guard, path, view))
+                raise _UseMaskedCopy(_use_view(view))
             return _redirect(args, key, view, "개인정보를 가명으로 바꾼 사본을 읽음")
         if tool in _WRITE_TOOLS:
             target = _resolve(args.get("file_path") or args.get("notebook_path") or "", cwd)
             if guard.is_protected(target) or guard.is_view(target):
-                raise Blocked("pii-guard 매핑표·명부·가명 사본 폴더의 파일은 Claude가 바꿀 수 없습니다.")
+                raise Blocked("매핑표·명부·가명 사본 폴더는 변경할 수 없습니다. 다른 작업 폴더를 선택하세요.")
             return None
         if tool in {"Grep", "Glob"}:
             target = _resolve(args.get("path") or "", cwd)
@@ -531,9 +534,9 @@ def on_pre_tool(guard: Guard, event: dict) -> dict | None:
                 # Codex·agy는 파일을 명령으로 읽는다. 가명 사본 폴더를 읽는 것은 허용한다
                 checked = _strip_view_paths(command)
             if guard.mentions_protected(checked):
-                raise Blocked("pii-guard 매핑표·명부를 열거나 복원하는 명령은 실행할 수 없습니다.")
+                raise Blocked("매핑표·명부를 열거나 복원하는 명령은 차단합니다. 보호 경로와 복원 명령을 제외하고 다시 시도하세요.")
             if found := guard.find(command):
-                raise Blocked(f"명령에 개인정보·차량정보·인증정보·기밀로 보이는 값이 있습니다({_summary(found)}).")
+                raise Blocked(f"명령에 보호 대상이 있습니다({_summary(found)}). 값을 빼거나 가명으로 바꿔 다시 시도하세요.")
             if not _MASK_ONLY.match(command):
                 for path in _command_paths(command, cwd):
                     if inspect(guard, path) is not None:  # 검사만 한다. 사본은 만들지 않는다
@@ -541,21 +544,23 @@ def on_pre_tool(guard: Guard, event: dict) -> dict | None:
                             view = plan_read(guard, path)
                             if view is not None:
                                 guard.note("파일 읽기", "가명 사본", target=view.name)
-                                raise Blocked(_use_view(guard, path, view))
+                                raise _UseMaskedCopy(_use_view(view))
                         raise Blocked(
-                            f"'{guard.label(path)}'에 개인정보가 있거나 있을 수 있어 명령으로 직접 열 수 없습니다. "
+                            "보호 대상이 있을 수 있는 파일은 명령으로 직접 열 수 없습니다. "
                             "Read 도구로 읽으면 자동으로 가명 처리됩니다."
                         )
             return None
         # 웹 검색·웹 읽기·MCP 등 밖으로 나가는 도구: 인자에 개인정보가 있으면 막는다
         text = json.dumps(args, ensure_ascii=False)
         if guard.mentions_protected(text):
-            raise Blocked("pii-guard 매핑표·명부를 다루는 도구 호출은 막았습니다.")
+            raise Blocked("매핑표·명부를 다루는 도구 호출을 차단했습니다. 보호 경로를 제외하고 다시 시도하세요.")
         if found := guard.find(text):
-            raise Blocked(f"'{tool}'에 넘기는 값에 개인정보·차량정보·인증정보·기밀로 보이는 값이 있습니다({_summary(found)}).")
+            raise Blocked(f"도구 입력에 보호 대상이 있습니다({_summary(found)}). 값을 빼거나 가명으로 바꿔 다시 시도하세요.")
         return None
     except Blocked as blocked:
-        guard.note(f"도구 {tool}", "차단", reason=str(blocked))
+        known_tool = tool if tool in _WRITE_TOOLS | {"Bash", "PowerShell", "Read", "NotebookRead", "Glob", "Grep"} else "기타"
+        reason = "가명 사본 사용 안내" if isinstance(blocked, _UseMaskedCopy) else str(blocked)
+        guard.note(f"도구 {known_tool}", "차단", reason=reason)
         return _deny(str(blocked))
 
 
@@ -677,9 +682,9 @@ def _strip_view_paths(command: str) -> str:
     return out
 
 
-def _use_view(guard: Guard, path: Path, view: Path) -> str:
+def _use_view(view: Path) -> str:
     return (
-        f"'{guard.label(path)}'에는 개인정보가 있어 원본을 그대로 읽을 수 없습니다. "
+        "개인정보가 있어 원본을 읽을 수 없습니다. "
         f"개인정보를 가명 토큰으로 바꾼 사본을 만들어 두었으니 이 파일을 대신 읽으십시오: {view}"
     )
 
@@ -811,9 +816,9 @@ def run(stdin=None, stdout=None, agent: str = "claude") -> int:
             raise ValueError("훅 입력이 JSON 객체가 아님")
         result, timed_out = _handle_with_deadline(event, HOOK_DEADLINE, agent)
     except Exception:  # noqa: BLE001 - 무슨 이벤트인지도 모르니 차단 신호(종료 코드 2)로 막는다
-        print("pii-guard: 훅 입력을 읽지 못해 막았습니다.", file=sys.stderr)
+        print("pii-guard: 훅 입력을 읽지 못해 차단했습니다. 입력 형식과 훅 설정을 확인한 뒤 다시 시도하세요.", file=sys.stderr)
         if agent == "agy":  # agy는 종료 코드로 막지 않는다. 도구 호출이면 거부 응답으로 막는다
-            stdout.write(json.dumps({"decision": "deny", "reason": "pii-guard: 훅 입력을 읽지 못해 막았습니다."}, ensure_ascii=False))
+            stdout.write(json.dumps({"decision": "deny", "reason": "pii-guard: 훅 입력을 읽지 못해 차단했습니다. 입력 형식과 훅 설정을 확인한 뒤 다시 시도하세요."}, ensure_ascii=False))
             return 0
         return 2
     if timed_out:
