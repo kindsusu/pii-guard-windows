@@ -54,3 +54,22 @@ def test_outgoing_checks_intermediate_commits(monkeypatch):
     monkeypatch.setattr(guard, "validate", lambda *args: None)
     with pytest.raises(guard.Refused):
         guard.outgoing(["refs/heads/main last refs/heads/main first"], ("privatetestindicator",))
+
+
+def test_store_package(tmp_path, monkeypatch):
+    import json
+    import zipfile
+    from tools import store_package
+
+    monkeypatch.setattr(store_package, "OUT", tmp_path)
+    with zipfile.ZipFile(store_package.build()) as archive:
+        manifest = json.loads(archive.read("manifest.json"))
+        assert "key" not in manifest
+        assert manifest["permissions"] == ["nativeMessaging"]
+        sites = {"https://claude.ai/*", "https://chatgpt.com/*", "https://gemini.google.com/*"}
+        assert set(manifest["host_permissions"]) == sites
+        assert all(set(script["matches"]) == sites for script in manifest["content_scripts"])
+        assert set(archive.namelist()) == {
+            "manifest.json", "background.js", "content.js", "page.js",
+            *(f"icons/icon{size}.png" for size in (16, 32, 48, 128)),
+        }
