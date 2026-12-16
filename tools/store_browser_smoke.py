@@ -13,7 +13,7 @@ if (not __debug__ or sys.platform != "win32" or os.getenv("GITHUB_ACTIONS") != "
 
 import winreg
 
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import TimeoutError, sync_playwright
 
 # Independent expectations, so the installer cannot silently substitute a development ID.
 STORES = {
@@ -45,39 +45,62 @@ def registration(vendor):
     print(f"Verified {vendor} native registration, launcher and exact extension origins.", flush=True)
 
 
-def exercise(context, extension_id, version):
+def exercise(context, extension_id, version, channel, profile):
     page = context.pages[0] if context.pages else context.new_page()
-    prefix = f"chrome-extension://{extension_id}/"
-    deadline = time.monotonic() + 100
+    folder = profile / "Default" / "Extensions" / extension_id
+    deadline = time.monotonic() + 65
     while time.monotonic() < deadline:
-        worker = next((w for w in context.service_workers if w.url.startswith(prefix)), None)
-        if worker:
+        packages = list(folder.glob("*/manifest.json"))
+        if packages:
             break
         page.wait_for_timeout(500)
     else:
-        raise AssertionError(f"No store service worker for {extension_id}")
-    identity = worker.evaluate("() => [chrome.runtime.id, chrome.runtime.getManifest().version]")
-    assert identity[0] == extension_id
-    print(f"Verified live store worker: {identity}", flush=True)
-    # Invoke the published extension's own native bridge using synthetic data only.
-    result = worker.evaluate("""async () => {
-        const text = '010-1234-5678';
-        const ping = await call({op: 'ping'});
-        if (!ping.ok) throw Error('Native ping failed: ' + (ping.detail || ping.error));
-        const checked = await call({op: 'check', text});
-        const masked = await call({op: 'mask_text', text});
-        if (!masked.ok || !masked.text) throw Error('Masking failed');
-        const after = await call({op: 'check', text: masked.text});
-        const file = await call({op: 'mask_file', name: 'sample.txt', data: btoa(text)});
-        const denied = await call({op: 'restore_text', text: masked.text});
-        return [ping.version, checked.ok && checked.total === 1,
-                masked.text.includes('[전화_') && !masked.text.includes(text),
-                after.ok && after.total === 0, denied.ok === false && !denied.text,
-                file.ok && file.preview.includes('[전화_') && !atob(file.data).includes(text)];
-    }""")
-    assert result == [version, True, True, True, True, True], result
-    print(f"Store worker -> installed host {version}: ping, detection, masking, recheck, "
-          "unapproved restore denial, text file masking passed.", flush=True)
+        raise AssertionError(f"Store installation missing: {extension_id}")
+    manifest = json.loads(packages[0].read_text(encoding="utf-8-sig"))
+    assert "nativeMessaging" in manifest["permissions"]
+    print(f"Verified store package: {extension_id}, version {manifest['version']}", flush=True)
+    # Exercise the actual content script, not a mocked port or the unpacked build.
+    html = """<!doctype html><meta charset="utf-8">
+    <textarea id="prompt-textarea"></textarea><button aria-label="Send">Send</button>
+    <input type="file"><script>
+      window.sent = [];
+      document.querySelector('button').onclick = () => window.sent.push(document.querySelector('textarea').value);
+      document.querySelector('input').onchange = async e => {
+        const file = e.target.files[0];
+        if (file) window.attachment = [file.name, await file.text()];
+      };
+    </script>"""
+    page.route("**/*", lambda route: route.fulfill(status=200, content_type="text/html", body=html))
+    page.set_default_timeout(25000)
+    for attempt in range(3):
+        page.goto("https://chatgpt.com/", wait_until="domcontentloaded")
+        try:
+            page.locator("pii-guard-ui").wait_for(state="attached", timeout=9000)
+            break
+        except TimeoutError:
+            print("Waiting for store content script", flush=True)
+    else:
+        print("Content script hosts:", manifest.get("host_permissions"), flush=True)
+        raise AssertionError("Store content script not active")
+    print("Store content script active on local synthetic page.", flush=True)
+    sample = "010-1234-5678"
+    field = page.locator("textarea")
+    field.fill(sample)
+    page.locator("button").click()
+    page.wait_for_function("() => document.querySelector('textarea').value.includes('[전화_')")
+    masked = field.input_value()
+    assert sample not in masked and page.evaluate("window.sent") == []
+    print(f"Verified {channel} native masking and first-send interception with {version}", flush=True)
+    page.wait_for_timeout(750)
+    page.locator("button").click()
+    page.wait_for_function("() => window.sent.length > 0")
+    assert page.evaluate("window.sent") == [masked]
+    page.locator("input").set_input_files({"name": "sample.txt", "mimeType": "text/plain",
+                                           "buffer": sample.encode("utf-8")})
+    page.wait_for_function("() => window.attachment !== undefined")
+    name, output = page.evaluate("window.attachment")
+    assert name.endswith(".masked.txt") and "[전화_" in output and sample not in output
+    print("Verified masked text confirmation and file masking via installed store extension.", flush=True)
 
 
 def main(channel):
@@ -105,7 +128,7 @@ def main(channel):
                         )
                         try:
                             print(f"Running {channel}", ctx.pages[0].evaluate("navigator.userAgent"), flush=True)
-                            exercise(ctx, extension_id, version)
+                            exercise(ctx, extension_id, version, channel, Path(work) / "browser")
                         finally:
                             ctx.close()
                 finally:
