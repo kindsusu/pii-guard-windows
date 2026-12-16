@@ -45,16 +45,41 @@ def registration(vendor):
     print(f"Verified {vendor} native registration, launcher and exact extension origins.", flush=True)
 
 
-def exercise(context, extension_id, version):
+def exercise(context, extension_id, version, channel, profile):
+    scheme = "chrome" if channel == "chrome" else "edge"
+    probe = context.new_page()
+    probe.goto(scheme + "://policy")
+    probe.wait_for_timeout(1500)
+    rows = probe.locator("policy-row").all_inner_texts()
+    print("Policy rows:", [s[:240] for s in rows if "ExtensionInstallForcelist" in s], flush=True)
+    probe.goto(scheme + "://version")
+    print("Relevant browser flags:", [s for s in probe.locator("body").inner_text().split()
+                                     if s.startswith("--disable-") and any(t in s for t in
+                                     ["extension", "network", "update"])][:8], flush=True)
+    probe.close()
     page = context.pages[0] if context.pages else context.new_page()
     prefix = f"chrome-extension://{extension_id}/"
-    deadline = time.monotonic() + 100
+    # A published MV3 service worker may stay dormant until a matching tab sends a message.
+    page.route("**/*", lambda route: route.fulfill(status=200, content_type="text/html",
+               body="<html><body><textarea id='prompt-textarea'></textarea></body></html>"))
+    deadline = time.monotonic() + 65
+    next_fixture = time.monotonic() + 2
     while time.monotonic() < deadline:
         worker = next((w for w in context.service_workers if w.url.startswith(prefix)), None)
         if worker:
             break
+        if time.monotonic() >= next_fixture:
+            folders = list((profile / "Default" / "Extensions" / extension_id).glob("*/manifest.json"))
+            print("Signed package in profile:", [p.parent.name for p in folders], flush=True)
+            page.goto("https://chatgpt.com/", wait_until="domcontentloaded", timeout=10000)
+            next_fixture = time.monotonic() + 8
         page.wait_for_timeout(500)
     else:
+        diag = context.new_page()
+        diag.goto(scheme + "://extensions")
+        diag.wait_for_timeout(1500)
+        print("Extension details:", [s[:250] for s in diag.locator("extensions-item").all_inner_texts()
+                                    if "PII Guard" in s], flush=True)
         raise AssertionError(f"No store service worker for {extension_id}")
     identity = worker.evaluate("() => [chrome.runtime.id, chrome.runtime.getManifest().version]")
     assert identity[0] == extension_id
@@ -105,7 +130,7 @@ def main(channel):
                         )
                         try:
                             print(f"Running {channel}", ctx.pages[0].evaluate("navigator.userAgent"), flush=True)
-                            exercise(ctx, extension_id, version)
+                            exercise(ctx, extension_id, version, channel, Path(work) / "browser")
                         finally:
                             ctx.close()
                 finally:

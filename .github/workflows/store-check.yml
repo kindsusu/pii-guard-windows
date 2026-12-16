@@ -1,0 +1,37 @@
+name: Windows store check
+on:
+  push:
+    branches: [verify/store-windows-196]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  browser:
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chrome, msedge]
+    runs-on: windows-2025
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-installer
+          path: dist
+          github-token: ${{ github.token }}
+          run-id: 49724218877
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Verify signed store extension with tested Windows installer
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          PYTHONUTF8: '1'
+        run: |
+          if ((Get-FileHash dist/PII-Guard-Setup-1.9.6.exe).Hash -ne 'E52CD294441E2FC4C82C807AAFD41B71845737CDA021256FA63205200B9F81A4') { throw 'Unexpected installer' }
+          python -m pip install playwright==1.56.0
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python tools/store_browser_smoke.py ${{ matrix.browser }}

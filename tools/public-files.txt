@@ -1,3 +1,4 @@
+.github/workflows/store-check.yml
 .github/workflows/windows.yml
 .gitignore
 LICENSE
