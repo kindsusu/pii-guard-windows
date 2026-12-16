@@ -28,18 +28,24 @@
     if (done) done(res);
   });
 
-  function ask(text, files) {
+  function ask(text, files, signal) {
     return new Promise((resolve) => {
       const id = ++seq;
-      const timeout = setTimeout(() => {
-        waiting.delete(id);
-        resolve({ ok: false, error: "pii-guard 검사가 제때 끝나지 않아 막았습니다." });
-      }, 30000);
-      waiting.set(id, (result) => {
+      function done(result) {
         waiting.delete(id);
         clearTimeout(timeout);
+        signal?.removeEventListener("abort", cancelled);
         resolve(result);
-      });
+      }
+      const cancelled = () => done(null);
+      if (signal?.aborted) {
+        resolve(null);
+        return;
+      }
+      const timeout = setTimeout(() =>
+        done({ ok: false, error: "pii-guard 검사가 제때 끝나지 않아 막았습니다." }), 30000);
+      waiting.set(id, done);
+      signal?.addEventListener("abort", cancelled, { once: true });
       document.dispatchEvent(new CustomEvent("pii-guard:check", { detail: JSON.stringify({ id, text, files }) }));
     });
   }
@@ -137,22 +143,28 @@
   }
 
   async function readRequestBody(request) {
+    const signal = request.signal;
+    signal.throwIfAborted();
     const reader = request.clone().body.getReader();
+    // 복제본의 취소는 원래 요청의 본문 소비를 기다릴 수 있다.
+    const cancelRead = () => { void reader.cancel().catch(() => {}); };
+    signal.addEventListener("abort", cancelRead, { once: true });
     const chunks = [];
     let size = 0;
     try {
       while (true) {
         const { value, done } = await reader.read();
+        signal.throwIfAborted();
         if (done) break;
         size += value.byteLength;
         if (size > MAX_BODY_BYTES) throw new TypeError("요청 본문이 너무 큽니다.");
         chunks.push(value);
       }
     } catch (error) {
-      // 원래 요청 쪽의 스트림이 소비되기 전에 복제본의 취소를 기다리면 멈출 수 있다.
-      void reader.cancel().catch(() => {});
+      cancelRead();
       throw error;
     } finally {
+      signal.removeEventListener("abort", cancelRead);
       reader.releaseLock();
     }
     const data = new Uint8Array(size);
@@ -207,10 +219,12 @@
     return /^(POST|PUT|PATCH)$/i.test(method) && watched(url);
   }
 
-  async function verdict(parts) {
+  async function verdict(parts, signal) {
+    signal?.throwIfAborted();
     if (parts === null) return UNREADABLE;
     if (!parts.files.length && !parts.text.trim()) return null;
-    const res = await ask(parts.text, parts.files);
+    const res = await ask(parts.text, parts.files, signal);
+    signal?.throwIfAborted();
     if (res.ok !== true || !Number.isSafeInteger(res.total) || res.total < 0) {
       return {
         code: res.code === "raw-upload" ? "raw-upload" : CHECK_FAILED.code,
@@ -218,7 +232,7 @@
       };
     }
     if (res.total > 0) {
-      return { code: "", message: `pii-guard: 보내려는 내용에 보호할 항목 ${res.total}건이 남아 있어 막았습니다.` };
+      return { code: "sensitive", total: res.total, message: `pii-guard: 보내려는 내용에 보호할 항목 ${res.total}건이 남아 있어 막았습니다.` };
     }
     return null;
   }
@@ -233,14 +247,18 @@
     const options = init == null ? undefined : { ...init };
     const method = options?.method ?? (input instanceof Request ? input.method : "GET");
     if (!needsCheck(url, method)) return originalFetch.call(this, input, options);
+    const signal = options?.signal === undefined && input instanceof Request ? input.signal : options?.signal;
+    signal?.throwIfAborted();
     let request;
     let problem;
     try {
       request = new Request(input, options);
-      problem = await verdict(await inspectRequest(request, options?.body));
+      problem = await verdict(await inspectRequest(request, options?.body), request.signal);
     } catch {
       problem = UNREADABLE;
     }
+    request?.signal.throwIfAborted();
+    signal?.throwIfAborted();
     if (problem) {
       report(problem);
       throw new TypeError(problem.message);
@@ -255,37 +273,47 @@
   const abort = xhr.abort;
   const setRequestHeader = xhr.setRequestHeader;
   xhr.open = function (method, url, ...rest) {
-    const info = { method: String(method), url: String(url), synchronous: rest[0] === false, pending: false };
+    const previous = xhrs.get(this);
+    const info = { method: String(method), url: String(url), synchronous: rest[0] === false, inspection: null };
     xhrs.set(this, info);
     try {
-      return open.call(this, info.method, info.url, ...rest);
+      const result = open.call(this, info.method, info.url, ...rest);
+      previous?.inspection?.abort();
+      return result;
     } catch (error) {
-      if (xhrs.get(this) === info) xhrs.delete(this);
+      if (xhrs.get(this) === info) {
+        if (previous) xhrs.set(this, previous);
+        else xhrs.delete(this);
+      }
       throw error;
     }
   };
   xhr.abort = function () {
-    xhrs.delete(this);
+    xhrs.get(this)?.inspection?.abort();
     return abort.call(this);
   };
   xhr.setRequestHeader = function (...args) {
-    if (xhrs.get(this)?.pending) throw new DOMException("요청을 검사하고 있습니다.", "InvalidStateError");
+    if (xhrs.get(this)?.inspection) throw new DOMException("요청을 검사하고 있습니다.", "InvalidStateError");
     return setRequestHeader.apply(this, args);
   };
   xhr.send = function (body) {
     const info = xhrs.get(this);
     if (!info || !needsCheck(info.url, info.method)) return send.call(this, body);
-    if (info.pending) throw new DOMException("요청을 검사하고 있습니다.", "InvalidStateError");
+    if (info.inspection) throw new DOMException("요청을 검사하고 있습니다.", "InvalidStateError");
     if (info.synchronous) {
       report(UNREADABLE);
       throw new TypeError(UNREADABLE.message);
     }
-    info.pending = true;
-    const snapshot = copyBody(body);
-    const inspect = async () => verdict(await inspectBody(snapshot));
+    info.inspection = new AbortController();
+    const { signal } = info.inspection;
+    let snapshot;
+    const inspect = async () => {
+      snapshot = copyBody(body);
+      return verdict(await inspectBody(snapshot), signal);
+    };
     inspect().catch(() => UNREADABLE).then((problem) => {
       // 검사 중 open/abort가 호출된 요청은 보낼 수 없다.
-      if (xhrs.get(this) !== info) return;
+      if (signal.aborted || xhrs.get(this) !== info) return;
       if (problem) {
         report(problem);
         this.dispatchEvent(new ProgressEvent("error"));
@@ -293,8 +321,7 @@
       }
       send.call(this, snapshot);
     }).catch(() => {
-      report(CHECK_FAILED);
-      this.dispatchEvent(new ProgressEvent("error"));
+      if (!signal.aborted && xhrs.get(this) === info) this.dispatchEvent(new ProgressEvent("error"));
     });
   };
 

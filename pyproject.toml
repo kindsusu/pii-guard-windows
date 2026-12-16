@@ -1,6 +1,6 @@
 [project]
 name = "pii-guard"
-version = "1.9.6"
+version = "1.9.7"
 description = "AI에 보내기 전 개인정보를 PC에서 가명 토큰으로 바꾸고 결과를 복원하는 도구"
 requires-python = ">=3.12,<3.13"
 license = "MIT"

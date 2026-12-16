@@ -99,3 +99,21 @@ def test_run_loop_round_trip(host, monkeypatch):
     first, second = decode(stdout)
     assert first["ok"] and first["roster"] == "none"
     assert "010-1234-5678" not in second["text"]
+
+
+def test_pipe_short_reads_and_truncation():
+    class SplitPipe(io.BytesIO):
+        def read(self, size):
+            return super().read(min(size, 2))
+
+    data = io.BytesIO()
+    write_message(data, {"id": 1, "op": "ping"})
+    write_message(data, {"id": 2, "op": "check", "text": "합성"})
+    pipe = SplitPipe(data.getvalue())
+    assert read_message(pipe)["id"] == 1
+    assert read_message(pipe)["id"] == 2
+    assert read_message(pipe) is None
+    short = SplitPipe(data.getvalue()[:-1])
+    assert read_message(short)["id"] == 1
+    with pytest.raises(ValueError):
+        read_message(short)

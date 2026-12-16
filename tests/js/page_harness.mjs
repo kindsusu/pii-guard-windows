@@ -58,7 +58,7 @@ class MockXHR {
 
 const ctx = {
   document, CustomEvent, URL, URLSearchParams, FormData, Blob, File, Request, Response, TextDecoder,
-  setTimeout, clearTimeout, DOMException, crypto: webcrypto,
+  setTimeout, clearTimeout, DOMException, AbortController, crypto: webcrypto,
   location: { href: "https://gemini.google.com/app", origin: "https://gemini.google.com" },
   fetch: async (input, init) => {
     const request = input instanceof Request ? input : new Request(input, init);
@@ -153,6 +153,28 @@ xhr.open("POST", CHECK_URL);
 duringCheck = () => xhr.abort();
 xhr.send(approvedFile());
 await new Promise((resolve) => setTimeout(resolve, 25));
-out.xhr_abort = result();
+let repeatedSend;
+try { xhr.send(approvedFile()); } catch (error) { repeatedSend = error.name; }
+out.xhr_abort = { ...result(), repeatedSend };
+
+for (const [name, mode] of [
+  ["fetch_preaborted", "before"],
+  ["fetch_unreadable_aborted", "unreadable"],
+  ["fetch_aborted_during_check", "during"],
+]) {
+  reset();
+  const controller = new AbortController();
+  const reason = new DOMException("합성 요청 취소", "AbortError");
+  const body = mode === "during" ? "010-1234-5678" : new ArrayBuffer(4);
+  const options = { method: "POST", body, signal: controller.signal };
+  if (mode === "before") controller.abort(reason);
+  if (mode === "during") duringCheck = () => controller.abort(reason);
+  const pending = mode === "before" ?
+    ctx.fetch(new Request(CHECK_URL, options)) : ctx.fetch(CHECK_URL, options);
+  if (mode === "unreadable") controller.abort(reason);
+  let rejection;
+  try { await pending; } catch (error) { rejection = error; }
+  out[name] = { ...result(), preservedReason: rejection === reason };
+}
 
 console.log(JSON.stringify(out));

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "PII Guard",
-  "version": "1.9.5",
+  "version": "1.9.7",
   "description": "Claude·ChatGPT·Gemini의 글과 파일을 이 PC에서 가리고, 답변의 개인정보·기밀과 링크를 검사합니다.",
   "icons": {
     "16": "icons/icon16.png",
@@ -11,7 +11,8 @@
   },
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAnBdVxV3kqg7WJvUzoQ+64bLiO7UV1hF7036tHc9NcvsnnP7widp7oTZ1lW+IoAiNDKxkDVxUOOp0muQQ5sChxwHJbrdGdwl6pBd8WjtNNT0vK+41g6DoLED8xbBKLn8P8lCB8f0LJ0vAK8X55BfT/6fV7T5GHHCHEBrywnDa2ZQ7bFNfayPUSsIW3xbmE2Ts7wlnMfjly2NMn0Yf7R/eWK/I22/t9WoLnrHz9DDAShgoJLL3nxmrof21ms5lnoXIipkhNTfmSZWb8bjwUKRTgz6NpboF6ZXJHbEySg1ciAyDZI/2xjcpwt//b9rpaURaRPJE9D+CJ2kT41L6UkzRcwIDAQAB",
   "permissions": [
-    "nativeMessaging"
+    "nativeMessaging",
+    "storage"
   ],
   "host_permissions": [
     "https://claude.ai/*",

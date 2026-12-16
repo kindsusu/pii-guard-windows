@@ -455,39 +455,36 @@ def on_user_prompt(guard: Guard, event: dict) -> dict | None:
     prompt = event.get("prompt") or ""
     found: Counter = Counter()
     cwd = Path(event.get("cwd") or os.getcwd())
-    risky = []
+    risky = False
     for path in mentioned_files(prompt, cwd):
         try:
-            if inspect(guard, path) is not None:
-                risky.append(path)
+            risky = inspect(guard, path) is not None
         except Blocked:
-            risky.append(path)
+            risky = True
+        if risky:
+            break
     if guard.mentions_protected(prompt):
-        reason = "pii-guard 매핑표·명부를 다루는 요청은 Claude에 보낼 수 없습니다."
+        reason = "pii-guard 매핑표·명부를 다루는 요청을 차단했습니다. 해당 파일과 경로의 언급을 빼고 다시 보내세요."
+        audit_reason = "매핑표·명부 언급"
     elif risky:
-        names = ", ".join(guard.label(p) for p in risky[:3])
         reason = (
-            f"@로 붙인 파일({names})에 개인정보가 있거나 검사할 수 없어 보내지 않았습니다. "
-            "@로 붙인 파일은 가명 처리를 거치지 않고 Claude에 들어갑니다. "
-            "@ 없이 경로만 적어 'OO 파일을 읽어 줘'처럼 요청하면 읽을 때 자동으로 가명 처리됩니다."
+            "@로 붙인 파일에 보호할 정보가 있거나 파일을 검사할 수 없어 전송을 차단했습니다. "
+            "@ 첨부를 제거하세요. 읽을 수 있는 문서는 경로만 적어 읽기를 요청하면 자동으로 가명 처리됩니다. "
+            "파일을 읽을 수 없으면 필요한 내용을 가명 처리해 붙여넣고 다시 보내세요."
         )
-        guard.note("입력", "차단", reason="@파일 멘션")
-        return {
-            "decision": "block",
-            "reason": reason,
-            "hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "suppressOriginalPrompt": True},
-        }
+        audit_reason = "@파일 멘션"
     else:
         found = guard.find(prompt)
         if not found:
             remember_tokens(event, prompt)  # 사용자가 붙여넣은 가명 글의 토큰
             return None
         reason = (
-            f"입력한 글에 개인정보·차량정보·인증정보·기밀로 보이는 값이 있어 보내지 않았습니다({_summary(found)}). "
-            "글을 복사한 뒤 'pii-guard clip'을 실행하면 클립보드 글이 가명으로 바뀝니다. 그 글을 붙여넣으십시오. "
-            "파일은 경로만 알려 주면 Claude가 읽을 때 자동으로 가명 처리됩니다."
+            f"보호할 정보가 감지되어 전송을 차단했습니다({_summary(found)}). "
+            "해당 내용을 빼고 다시 보내세요. 내용을 남기려면 글을 복사하고 PC 터미널에서 'pii-guard clip'을 실행한 뒤 "
+            "가명 처리된 글을 붙여넣고 다시 보내세요. Windows에서는 ‘가명본 검토 후 복사’로 가린 항목을 확인할 수 있습니다."
         )
-    guard.note("입력", "차단", counts=found, reason=None if found else "매핑표·명부 언급")
+        audit_reason = None
+    guard.note("입력", "차단", counts=found, reason=audit_reason)
     return {
         "decision": "block",
         "reason": reason,
@@ -725,9 +722,9 @@ def handle(event: dict, guard: Guard | None = None) -> dict | None:
         from pii_guard.cli import RosterUnavailable
 
         if isinstance(exc, RosterUnavailable):
-            reason = f"pii-guard: {exc} 그동안 안전을 위해 막았습니다."
+            reason = "pii-guard가 등록된 명부를 읽지 못해 차단했습니다. PC에서 명부 위치와 읽기 권한을 확인한 뒤 다시 시도하세요."
         else:
-            reason = f"pii-guard 검사 중 오류가 나서 안전을 위해 막았습니다({type(exc).__name__}). 관리자에게 문의하십시오."
+            reason = "pii-guard 검사 중 오류가 발생해 차단했습니다. PC에서 'pii-guard doctor'로 설치와 설정을 점검한 뒤 다시 시도하세요."
         return fail_closed(event, reason)
     finally:
         from pii_guard.agents import AGENTS
@@ -788,7 +785,10 @@ def _handle_with_deadline(event: dict, deadline: float, agent: str = "claude") -
     worker.start()
     worker.join(deadline)
     if worker.is_alive():
-        reason = f"pii-guard 검사가 {int(deadline)}초 안에 끝나지 않아 안전을 위해 막았습니다. 파일을 나눠 주십시오."
+        reason = (
+            f"pii-guard 검사가 {int(deadline)}초 안에 끝나지 않아 차단했습니다. "
+            "입력이나 파일을 더 작은 분량으로 나눈 뒤 다시 시도하세요."
+        )
         if agent == "claude":
             return fail_closed(event, reason), True
         from pii_guard import agents

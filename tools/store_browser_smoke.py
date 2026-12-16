@@ -45,7 +45,7 @@ def registration(vendor):
     print(f"Verified {vendor} native registration, launcher and exact extension origins.", flush=True)
 
 
-def exercise(context, extension_id, version, channel, profile):
+def exercise(context, extension_id, version, channel, profile, installer):
     page = context.pages[0] if context.pages else context.new_page()
     folder = profile / "Default" / "Extensions" / extension_id
     deadline = time.monotonic() + 65
@@ -102,6 +102,16 @@ def exercise(context, extension_id, version, channel, profile):
     assert name.endswith(".masked.txt") and "[전화_" in output and sample not in output
     print("Verified masked text confirmation and file masking via installed store extension.", flush=True)
 
+    draft = "Synthetic draft 010-2222-3333"
+    field.fill(draft)
+    subprocess.run([installer, "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-",
+                    "/NOCLOSEAPPLICATIONS"], check=True, timeout=180)
+    assert field.input_value() == draft and page.evaluate("window.sent") == [masked]
+    page.locator("button").click()
+    page.wait_for_function("() => document.querySelector('textarea').value.includes('[전화_')")
+    assert "2222-3333" not in field.input_value() and page.evaluate("window.sent") == [masked]
+    print("Verified draft preservation and native reconnection after in-place install.", flush=True)
+
 
 def main(channel):
     vendor, extension_id, update_url = STORES[channel]
@@ -128,7 +138,7 @@ def main(channel):
                         )
                         try:
                             print(f"Running {channel}", ctx.pages[0].evaluate("navigator.userAgent"), flush=True)
-                            exercise(ctx, extension_id, version, channel, Path(work) / "browser")
+                            exercise(ctx, extension_id, version, channel, Path(work) / "browser", installer.resolve())
                         finally:
                             ctx.close()
                 finally:

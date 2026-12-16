@@ -36,6 +36,7 @@ def test_gemini_clean_request_passes(results):
 def test_chatgpt_conversation_is_checked(results):
     r = results["chatgpt_json"]
     assert "900101-1234567" in r["checked"] and not r["sent"]
+    assert r["blocked"] == ["sensitive"]
 
 
 @pytest.mark.parametrize("case", [
@@ -91,6 +92,18 @@ def test_numeric_json_uses_exact_representation(results):
 
 def test_aborted_xhr_cannot_upload_after_check(results):
     assert not results["xhr_abort"]["sent"]
+    assert not results["xhr_abort"]["blocked"]
+    assert results["xhr_abort"]["repeatedSend"] == "InvalidStateError"
+
+
+@pytest.mark.parametrize("case", [
+    "fetch_preaborted", "fetch_unreadable_aborted", "fetch_aborted_during_check",
+])
+def test_aborted_fetch_keeps_site_reason_without_sending_or_reporting(results, case):
+    r = results[case]
+    assert r["preservedReason"]
+    assert not r["sent"] and not r["blocked"]
+    assert bool(r["checked"]) == (case == "fetch_aborted_during_check")
 
 
 def test_unrelated_site_not_checked(results):

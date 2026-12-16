@@ -55,7 +55,8 @@ $before = (Get-FileHash $map).Hash
 $stale = Join-Path $folder '_internal\pii_guard-1.5.0.dist-info'
 New-Item -ItemType Directory -Path $stale -ErrorAction Stop | Out-Null
 "Metadata-Version: 2.1`nName: pii-guard`nVersion: 1.5.0`n" | Set-Content (Join-Path $stale 'METADATA') -Encoding ascii
-Invoke-Installer $file
+& $python tools\verify_published_update.py --idle-upgrade $file
+if ($LASTEXITCODE) { throw "Native connection blocked reinstallation" }
 Confirm-InstalledVersion $version
 & $exe restore (Join-Path $env:RUNNER_TEMP 'synthetic.masked.txt')
 if ($LASTEXITCODE) { throw "Restore after upgrade failed" }

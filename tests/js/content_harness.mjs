@@ -45,9 +45,11 @@ class Element extends EventTarget {
   constructor(tagName) { super(); this.tagName = tagName.toUpperCase(); }
   set textContent(content) { this.content = content; this.children = []; }
   get textContent() { return this.content + this.children.map((c) => c.textContent).join(""); }
-  appendChild(element) { this.children.push(element); }
+  appendChild(element) { element.parent = this; this.children.push(element); }
   replaceChildren() { this.children = []; }
-  remove() {}
+  remove() {
+    if (this.parent) this.parent.children = this.parent.children.filter(child => child !== this);
+  }
   focus() {}
   getAttribute() { return null; }
   closest() { return null; }
@@ -100,13 +102,18 @@ function openPage(withInspector = true) {
   const send = new Element("button");
   send.textContent = "보내기";
   send.closest = (selector) => selector === "button" ? send : null;
+  send.getAttribute = (key) => key === "data-testid" ? "send-button" : null;
 
   const document = new EventTarget();
   const window = new EventTarget();
+  const navigation = new EventTarget();
+  const location = { href: "https://chatgpt.com/c/fake" };
+  window.navigation = navigation;
   if (withInspector) document.addEventListener("pii-guard:probe", () =>
     document.dispatchEvent(new BrowserEvent("pii-guard:ready")));
   let selected = "";
   let timerId = 0;
+  let now = 0;
   const dialogRoot = { querySelector: find };
   const createElement = (tagName) => {
     const element = new Element(tagName);
@@ -159,7 +166,8 @@ function openPage(withInspector = true) {
     ClipboardEvent: BrowserEvent, DragEvent: BrowserEvent, CustomEvent: BrowserEvent,
     HTMLInputElement: Input, HTMLTextAreaElement: TextArea, File, FileReader: Reader, DataTransfer, atob,
     navigator: { clipboard: { writeText: async (value) => copied.push(value) } },
-    location: { href: "https://chatgpt.com/c/fake" },
+    performance: { now: () => now },
+    location,
     setTimeout(callback, ms) { scheduled.set(++timerId, { callback, ms }); return timerId; },
     clearTimeout(id) { scheduled.delete(id); },
     setInterval(callback, ms) { scheduled.set(++timerId, { callback, ms }); return timerId; },
@@ -185,8 +193,12 @@ function openPage(withInspector = true) {
     assert.ok(timer, `expected timer at ${ms} ms`);
     timer.callback();
   }
-  return { editor, input, send, document, window, find, press, fire, fireTimer, sent, chosen, requested, copied,
-    handlers, select: (text) => { selected = text; } };
+  function navigate(href) {
+    location.href = href;
+    navigation.dispatchEvent(new BrowserEvent("currententrychange"));
+  }
+  return { editor, input, send, document, window, find, press, fire, fireTimer, sent, chosen, requested, copied, navigate,
+    handlers, select: (text) => { selected = text; }, advance: (ms) => { now += ms; } };
 }
 
 async function reviewSend() {
@@ -309,7 +321,7 @@ async function reviewFile() {
   app.handlers.check = () => ({ok: true});
   assert.equal((await check({})).ok, false);
   app.handlers.check = () => ({ok: true, total: 0});
-  app.window.dispatchEvent(new BrowserEvent("pagehide"));
+  app.navigate("https://chatgpt.com/c/another");
   assert.equal((await check({})).ok, false);
   assert.equal(app.find(".previews").textContent, "");
 }
@@ -502,8 +514,74 @@ async function failedChecks() {
   }
 }
 
+async function requestWarnings() {
+  const app = openPage();
+  const notes = app.find(".notes");
+  const status = app.find(".request-status");
+  const block = (code = "unreadable-request", details = {}) => app.document.dispatchEvent(
+    new BrowserEvent("pii-guard:blocked", { detail: JSON.stringify({ code, ...details }) }),
+  );
+  for (let i = 0; i < 30; i++) block();
+  block("check-failed", { message: ORIGINAL });
+  assert.match(status.textContent, /31건.*요청 검사 실패/);
+  assert.equal(status.hidden, false);
+  assert.equal(notes.children.length, 0);
+
+  const settingsButton = new Element("button");
+  settingsButton.textContent = "Send feedback";
+  settingsButton.closest = () => settingsButton;
+  app.fire(settingsButton, "click");
+  await tick();
+  block();
+  assert.equal(notes.children.length, 0);
+  app.editor.value = "일반 안내";
+  app.fire(app.send, "click", { isTrusted: false });
+  await tick();
+  block();
+  assert.equal(notes.children.length, 0);
+
+  app.fire(app.send, "click");
+  await tick();
+  block();
+  assert.equal(notes.children.length, 1);
+  assert.match(notes.textContent, /검사할 수 없는 요청/);
+  app.advance(8999);
+  block("check-failed");
+  assert.match(notes.textContent, /검사할 수 없는 요청/);
+  app.advance(1);
+  block("check-failed");
+  assert.equal(notes.children.length, 1);
+  assert.match(notes.textContent, /요청 검사 실패/);
+  app.advance(6001);
+  block();
+  assert.match(notes.textContent, /요청 검사 실패/);
+
+  app.window.dispatchEvent(new BrowserEvent("popstate"));
+  block();
+  assert.equal(notes.children.length, 0);
+  assert.match(status.textContent, /1건/);
+  app.fire(app.editor, "keydown", { key: "Enter" });
+  await tick();
+  block();
+  assert.equal(notes.children.length, 1);
+  app.navigate("https://chatgpt.com/c/another");
+  block();
+  assert.equal(notes.children.length, 0);
+  app.fire(app.send, "click");
+  await tick();
+  app.advance(15001);
+  block();
+  assert.equal(notes.children.length, 0);
+  block("sensitive", { total: 2, message: ORIGINAL });
+  block("raw-upload", { message: ORIGINAL });
+  assert.equal(notes.children.length, 2);
+  assert.match(notes.textContent, /보호할 항목 2건/);
+  assert.match(notes.textContent, /다시 첨부/);
+  assert.ok(!notes.textContent.includes(ORIGINAL));
+}
+
 const cases = [
-  replyRisks, failedChecks, strictReview, diagnose, reviewSend, editedDraft, editedInReview, reviewPastedText, reviewFile, oldHostFile, explicitRestore, healthChanges,
+  requestWarnings, replyRisks, failedChecks, strictReview, diagnose, reviewSend, editedDraft, editedInReview, reviewPastedText, reviewFile, oldHostFile, explicitRestore, healthChanges,
 ];
 for (const fn of cases) await fn();
 console.log(`${cases.length} browser behavior scenarios passed`);

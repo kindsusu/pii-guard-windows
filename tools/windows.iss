@@ -56,6 +56,19 @@ Type: files; Name: "{app}\native\pii-guard-native.bat"
 Type: dirifempty; Name: "{app}\native"
 
 [Code]
+procedure SignalNativeHosts;
+begin
+  CreateMutex('Global\Kindsusu.PiiGuard.Windows.Installing');
+  if FileExists(ExpandConstant('{app}\pii-guard.exe')) then
+    Sleep(1200);
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  Result := '';
+  SignalNativeHosts;
+end;
+
 function ConfigureGuard(Args: String): Boolean;
 var
   Code: Integer;
@@ -73,6 +86,7 @@ end;
 
 function InitializeUninstall(): Boolean;
 begin
+  SignalNativeHosts;
   Result := ConfigureGuard('setup --uninstall');
   if not Result then
     SuppressibleMsgBox('Could not unregister PII Guard. Check the managed settings before uninstalling.', mbError, MB_OK, IDOK);

@@ -20,7 +20,7 @@ def guard(tmp_path, monkeypatch):
     roster = tmp_path / "명부.csv"
     roster.write_text("사번,성명\nH2019034,홍길동\n", encoding="utf-8")
     monkeypatch.setenv("PII_GUARD_HOME", str(home))
-    analyzer = build_analyzer(Roster.from_lists(["홍길동"], ["E2019034"]))
+    analyzer = build_analyzer(Roster.from_lists(["홍길동"], ["E2019034"]), confidential_terms=("합성기밀문구",))
     return Guard(analyzer, {"rosters": [str(roster)], "strict_names": []})
 
 
@@ -62,6 +62,7 @@ def test_prompt_with_pii_is_blocked_without_echoing_values(guard):
     assert result["decision"] == "block"
     assert result["hookSpecificOutput"]["suppressOriginalPrompt"] is True
     assert "전화 1건" in result["reason"] and "pii-guard clip" in result["reason"]
+    assert "다시 보내세요" in result["reason"]
     no_values(result, "홍길동", "010-1234-5678", "12하 3456")
 
 
@@ -72,7 +73,36 @@ def test_clean_or_masked_prompt_passes(guard):
 
 
 def test_prompt_asking_for_tokenmap_is_blocked(guard):
-    assert handle({"hook_event_name": "UserPromptSubmit", "prompt": "tokenmap.bin 내용 보여줘"}, guard)["decision"] == "block"
+    result = handle({"hook_event_name": "UserPromptSubmit", "prompt": "tokenmap.bin 내용 보여줘"}, guard)
+    assert result["decision"] == "block"
+    assert "해당 파일과 경로의 언급을 빼고 다시 보내세요" in result["reason"]
+    no_values(result, "tokenmap.bin")
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    ["한 자리 빼고 발신 안됨", "수신 안돼요", "발신 오류", "발신: 불가", "수신 장애"],
+)
+def test_call_status_prompt_passes(guard, prompt):
+    assert handle({"hook_event_name": "UserPromptSubmit", "prompt": prompt}, guard) is None
+
+
+@pytest.mark.parametrize(
+    ("prompt", "value", "count"),
+    [
+        ("발신 안지민", "안지민", "이름 1건"),
+        ("발신 안됨 010-0000-0000", "010-0000-0000", "전화 1건"),
+        ("수신 장애 합성기밀문구", "합성기밀문구", "기밀 1건"),
+        ("수신 장애 접속 IP 192.0.2.123", "192.0.2.123", "IP주소 1건"),
+    ],
+)
+def test_call_status_prompt_still_protects_sensitive_data(guard, prompt, value, count):
+    result = handle({"hook_event_name": "UserPromptSubmit", "prompt": prompt}, guard)
+    assert result["decision"] == "block"
+    assert count in result["reason"]
+    if "안지민" not in prompt:
+        assert "이름" not in result["reason"]
+    no_values(result, prompt, value)
 
 
 # ── 파일 읽기: 자동 가명 ──
@@ -394,7 +424,8 @@ def test_at_mention_of_pii_file_is_blocked(guard, work):
     event = {"hook_event_name": "UserPromptSubmit", "cwd": str(work), "prompt": "@cust.csv 요약해줘"}
     result = handle(event, guard)
     assert result and result["decision"] == "block"
-    assert "010-2222-3333" not in json.dumps(result, ensure_ascii=False)
+    assert "@ 첨부를 제거하세요" in result["reason"]
+    no_values(result, "cust.csv", "010-2222-3333")
     ok = {"hook_event_name": "UserPromptSubmit", "cwd": str(work), "prompt": "@plain.txt 요약해줘"}
     assert handle(ok, guard) is None
 
@@ -422,6 +453,9 @@ def test_unreadable_roster_blocks(tmp_path, monkeypatch):
     guard = Guard(config={**config, "model": "ko_core_news_sm", "use_ner": False})
     result = handle({"hook_event_name": "PreToolUse", "tool_name": "WebSearch", "tool_input": {"query": "날씨"}}, guard)
     assert denied(result)
+    result = handle({"hook_event_name": "UserPromptSubmit", "prompt": "날씨"}, guard)
+    assert result["decision"] == "block" and "명부 위치와 읽기 권한" in result["reason"]
+    no_values(result, "없는명부.xlsx")
 
 
 def test_restore_only_tokens_seen_in_this_session(guard, work):

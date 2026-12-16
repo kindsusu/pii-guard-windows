@@ -24,6 +24,7 @@ import re
 import struct
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -51,8 +52,54 @@ NOTE_REASONS = {
 
 
 # ── 메시지 입출력 ─────────────────────────────────────────────────────
+def _read_exact(stream, size: int) -> bytes:
+    # Windows 파이프를 버퍼 없이 읽을 때 한 번에 한 프레임이 도착하지 않을 수 있다.
+    data = bytearray()
+    while len(data) < size:
+        chunk = stream.read(size - len(data))
+        if not chunk:
+            break
+        data.extend(chunk)
+    return bytes(data)
+
+
+def _windows_reader(stream):
+    """설치 신호는 요청 사이에서만 본다. 이미 처리 중인 검사는 끝까지 응답한다."""
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    handle = wintypes.HANDLE(msvcrt.get_osfhandle(stream.fileno()))
+    if kernel.GetFileType(handle) != 3:  # FILE_TYPE_PIPE
+        return lambda: read_message(stream)
+    kernel.OpenMutexW.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR)
+    kernel.OpenMutexW.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    available = wintypes.DWORD()
+
+    def read_next():
+        while True:
+            mutex = kernel.OpenMutexW(0x00100000, False, r"Global\Kindsusu.PiiGuard.Windows.Installing")
+            if mutex:
+                kernel.CloseHandle(mutex)
+                return None
+            if ctypes.get_last_error() == 5:  # 다른 계정의 설치 신호가 있는 경우에도 양보
+                return None
+            if not kernel.PeekNamedPipe(handle, None, 0, None, ctypes.byref(available), None):
+                if ctypes.get_last_error() == 109:  # ERROR_BROKEN_PIPE
+                    return None
+                raise ctypes.WinError(ctypes.get_last_error())
+            if available.value:
+                # BufferedReader의 선읽기 때문에 다음 프레임이 파이프에서 사라지지 않도록 한다.
+                return read_message(getattr(stream, "raw", stream))
+            time.sleep(0.1)
+
+    return read_next
+
+
 def read_message(stream) -> dict | None:
-    header = stream.read(4)
+    header = _read_exact(stream, 4)
     if not header:
         return None
     if len(header) != 4:
@@ -60,7 +107,7 @@ def read_message(stream) -> dict | None:
     (size,) = struct.unpack("<I", header)
     if not 0 < size <= MAX_MESSAGE_BYTES:
         raise ValueError("잘못된 메시지 크기")
-    body = stream.read(size)
+    body = _read_exact(stream, size)
     if len(body) != size:
         raise ValueError("잘린 메시지")
     message = json.loads(body.decode("utf-8"))
@@ -261,12 +308,16 @@ class Host:
 
 
 def run(stdin=None, stdout=None) -> int:
-    stdin = stdin or sys.stdin.buffer
+    if stdin is None and sys.platform == "win32":
+        read_next = _windows_reader(sys.stdin.buffer)
+    else:
+        stdin = stdin or sys.stdin.buffer
+        read_next = lambda: read_message(stdin)
     stdout = stdout or sys.stdout.buffer
     host = None
     while True:
         try:
-            request = read_message(stdin)
+            request = read_next()
         except (ValueError, OSError, RecursionError):
             return 1
         if request is None:

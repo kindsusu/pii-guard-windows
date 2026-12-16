@@ -25,10 +25,19 @@ const responseError = { ok: false, error: "PC 프로그램의 검사 응답을 �
 const versionError = {
   ok: false,
   connection: false,
-  error: "브라우저 확장과 PC 프로그램의 버전이 맞지 않습니다. 최신 설치 후 대화 탭을 새로 고치십시오.",
+  error: "브라우저 확장과 PC 프로그램의 버전이 맞지 않습니다. 초안을 보관한 뒤 PC 프로그램과 확장을 업데이트하고 대화 탭을 다시 여세요.",
 };
 
 let port = null;
+let idleTimer;
+const IDLE_MS = 20_000;
+function disconnectIdle() {
+  clearTimeout(idleTimer);
+  if (!port || pending.size) return;
+  const old = port;
+  port = null;
+  old.disconnect();
+}
 let nextId = 1;
 const pending = new Map();
 
@@ -38,6 +47,7 @@ function finish(id, response) {
   pending.delete(id);
   clearTimeout(job.timer);
   job.resolve(response);
+  if (!pending.size && port) idleTimer = setTimeout(disconnectIdle, IDLE_MS);
 }
 
 function isObject(value) {
@@ -130,6 +140,7 @@ function connect() {
     void chrome.runtime.lastError;
     if (port !== opened) return;
     port = null;
+    clearTimeout(idleTimer);
     for (const id of pending.keys()) finish(id, connectionError);
   });
   return opened;
@@ -142,6 +153,7 @@ function call(request) {
   if (pending.size >= MAX_PENDING) {
     return Promise.resolve({ ok: false, error: "대기 중인 검사가 너무 많습니다. 잠시 후 다시 시도하십시오." });
   }
+  clearTimeout(idleTimer);
   const id = nextId++;
   const { timeout, size } = LIMITS[request.op];
 
@@ -150,11 +162,7 @@ function call(request) {
       const error = "PC의 pii-guard가 제때 응답하지 않아 막았습니다. 다시 시도하십시오.";
       finish(id, request.op === "ping" ? { ok: false, connection: false, error } : { ok: false, error });
       // 네이티브가 멈췄고 대기 중인 요청이 없으면 다음 요청은 새 연결을 시작한다.
-      if (!pending.size && port) {
-        const opened = port;
-        port = null;
-        opened.disconnect();
-      }
+      disconnectIdle();
     }, timeout);
     pending.set(id, { resolve, op: request.op, pieces: [], size: 0, limit: size, timer });
     try {
@@ -162,6 +170,7 @@ function call(request) {
       opened.postMessage({ ...request, id });
     } catch {
       finish(id, connectionError);
+      disconnectIdle();
     }
   });
 }
@@ -171,3 +180,54 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   call(message.payload).then(sendResponse);
   return true;
 });
+
+// 동봉판만 자체 폴더의 새 버전을 반영한다. 스토어판은 브라우저가 업데이트한다.
+// 열려 있는 대화 탭은 새로고침하지 않는다. 등록된 사이트를 전부 닫은 뒤에만 교체한다.
+const UNPACKED_ID = "monogofkccggcmdcldncplihpcenmiim";
+let updating = false;
+
+function newer(candidate, current) {
+  const valid = value => typeof value === "string" && /^\d{1,5}\.\d{1,5}\.\d{1,5}$/.test(value);
+  if (!valid(candidate) || !valid(current)) return false;
+  const parts = current.split(".").map(Number);
+  for (const [i, n] of candidate.split(".").map(Number).entries()) {
+    if (n !== parts[i]) return n > parts[i];
+  }
+  return false;
+}
+
+async function refreshUnpacked() {
+  if (updating || pending.size || chrome.runtime.id !== UNPACKED_ID) return;
+  updating = true;
+  try {
+    const current = chrome.runtime.getManifest();
+    const url = chrome.runtime.getURL("manifest.json");
+    const file = await fetch(url, { cache: "no-store" });
+    if (!file.ok) return;
+    const next = await file.json();
+    if (next.name !== current.name || next.key !== current.key || !newer(next.version, current.version)) return;
+    const active = async () => (await chrome.tabs.query({ url: current.host_permissions })).length > 0;
+    if (await active() || pending.size) return;
+    const marker = current.version + ":" + next.version;
+    if ((await chrome.storage.local.get("reloadAttempt")).reloadAttempt === marker) return;
+    // 설치 중이거나 다른 폴더의 호스트라면 연결 성공 전까지 기다린다.
+    const result = await call({ op: "ping" });
+    if (!result.ok || result.version !== next.version || await active() || pending.size) return;
+    await chrome.storage.local.set({ reloadAttempt: marker });
+    if (await active() || pending.size) {
+      await chrome.storage.local.remove("reloadAttempt");
+      return;
+    }
+    disconnectIdle();
+    chrome.runtime.reload();
+  } catch {
+    // 파일 교체 중·스토리지 접근 실패 시 현재 보호를 유지한다. 페이지를 강제로 바꾸지 않는다.
+  } finally {
+    updating = false;
+  }
+}
+
+if (chrome.runtime.id === UNPACKED_ID) {
+  chrome.runtime.onStartup.addListener(refreshUnpacked);
+  chrome.tabs.onRemoved.addListener(refreshUnpacked);
+}

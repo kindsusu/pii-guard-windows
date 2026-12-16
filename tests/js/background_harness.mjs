@@ -27,7 +27,12 @@ function frames(id, value) {
   return messages;
 }
 
-function fixture() {
+function fixture(options = {}) {
+  let refresh;
+  let reloads = 0;
+  let marker;
+  let active = options.active;
+  const manifest = { name: "PII Guard", version: "1.9.7", key: "fixture", host_permissions: ["https://chatgpt.com/*"] };
   let handleMessage;
   let now = 0;
   let nextTimer = 0;
@@ -63,15 +68,31 @@ function fixture() {
 
   vm.runInNewContext(source, {
     atob,
+    fetch: async url => {
+      assert.equal(url, "local/manifest.json");
+      return { ok: true, json: async () => ({ ...manifest, version: options.version || "1.9.7" }) };
+    },
     chrome: {
+      tabs: { onRemoved: { addListener(fn) { refresh = fn; } },
+              async query(filter) { assert.equal(filter.url, manifest.host_permissions); return active ? [{}] : []; } },
+      storage: { local: {
+        async get() { return {reloadAttempt: marker}; },
+        async set(data) { marker = data.reloadAttempt; },
+        async remove() { marker = undefined; },
+      } },
       runtime: {
+        id: options.id || "monogofkccggcmdcldncplihpcenmiim",
+        onStartup: { addListener(fn) { refresh = fn; } },
+        getManifest: () => manifest,
+        getURL: path => "local/" + path,
+        reload() { reloads++; },
         connectNative,
         get lastError() { return runtimeError; },
         onMessage: { addListener(fn) { handleMessage = fn; } },
       },
     },
     setTimeout(fn, delay) {
-      timers.set(++nextTimer, { fn, deadline: now + delay });
+      timers.set(++nextTimer, { fn, delay, deadline: now + delay });
       return nextTimer;
     },
     clearTimeout(id) { timers.delete(id); },
@@ -97,9 +118,12 @@ function fixture() {
 
   return {
     request, advance,
+    get refresh() { return refresh; },
+    get reloads() { return reloads; },
+    set active(value) { active = value; },
     get port() { return ports.at(-1); },
     get lastRequest() { return ports.at(-1).requests.at(-1); },
-    get timerCount() { return timers.size; },
+    get timerCount() { return [...timers.values()].filter(t => t.delay !== 20000).length; },
     set failConnect(value) { failConnect = value; },
   };
 }
@@ -264,7 +288,45 @@ async function disconnectAndQueueLimit() {
   assert.equal((await f.request("constructor")).ok, false);
 }
 
-const tests = [nativeResponses, fullSizeKoreanAttachment, duplicateOrMissingSequences, invalidFramesAndPayloads,
+async function idleAndRefresh() {
+  const f = fixture({active: true, version: "1.10.0"});
+  const first = f.request("check");
+  const old = f.port;
+  f.advance(20000);
+  assert.ok(!old.closed);
+  old.emitResponse(f.lastRequest.id, success({total: 0, counts: {}, strict: false}));
+  await first;
+  f.advance(19999);
+  assert.ok(!old.closed);
+  const second = f.request("check");
+  f.advance(1000);
+  assert.ok(!old.closed);
+  f.port.emitResponse(f.lastRequest.id, success({total: 0, counts: {}, strict: false}));
+  await second;
+  f.advance(20000);
+  assert.ok(old.closed);
+  await f.refresh();
+  assert.equal(f.reloads, 0);
+  f.active = false;
+  const refresh = f.refresh();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.notEqual(f.port, old);
+  assert.equal(f.lastRequest.op, "ping");
+  f.port.emitResponse(f.lastRequest.id, success({version: "1.10.0", roster: "none", count: 0, strict: false}));
+  await refresh;
+  assert.equal(f.reloads, 1);
+  await f.refresh();
+  assert.equal(f.reloads, 1);
+  for (const version of ["1.9.7", "1.9.6", "bogus"]) {
+    const same = fixture({version});
+    await same.refresh();
+    assert.equal(same.port, undefined);
+    assert.equal(same.reloads, 0);
+  }
+  assert.equal(fixture({id: "cbgnbnkcajfegcacinppmajoebdfploc"}).refresh, undefined);
+}
+
+const tests = [idleAndRefresh, nativeResponses, fullSizeKoreanAttachment, duplicateOrMissingSequences, invalidFramesAndPayloads,
   versionErrorAndSafeFailure, currentRequestsOnly, timeoutDiscardsLateResponse, disconnectAndQueueLimit];
 for (const test of tests) await test();
 console.log(`${tests.length} native messaging scenarios passed`);

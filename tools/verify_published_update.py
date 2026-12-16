@@ -35,6 +35,24 @@ def verify_installed(exe: Path, expected: str) -> None:
     assert reported == expected and metadata == [f"pii_guard-{expected}.dist-info"]
 
 
+def verify_idle_upgrade(installer: Path) -> None:
+    exe = setup.target_dir() / "pii-guard.exe"
+    with subprocess.Popen([exe, "native"], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as host:
+        try:
+            for seq in (1, 2):
+                native.write_message(host.stdin, {"id": seq, "op": "ping"})
+            for seq in (1, 2):
+                reply = native.read_message(host.stdout)
+                assert reply and reply["id"] == seq and json.loads(base64.b64decode(reply["piece"]))["ok"]
+            assert host.poll() is None
+            subprocess.run([installer, "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-",
+                            "/NOCLOSEAPPLICATIONS"], check=True, timeout=180)
+            assert host.wait(timeout=10) == 0
+            print("Verified graceful idle native exit during install without closing applications.")
+        finally:
+            host.stdin.close()
+
+
 def verify(root: Path) -> None:
     expected = os.environ["RELEASE_VERSION"]
     digest = os.environ["RELEASE_SHA256"]
@@ -86,6 +104,9 @@ if __name__ == "__main__":
     if (sys.platform != "win32" or os.getenv("GITHUB_ACTIONS") != "true"
             or os.getenv("RUNNER_ENVIRONMENT") != "github-hosted" or not __debug__):
         sys.exit("Only supported on a disposable hosted Windows runner with assertions enabled.")
+    if len(sys.argv) == 3 and sys.argv[1] == "--idle-upgrade":
+        verify_idle_upgrade(Path(sys.argv[2]))
+        sys.exit(0)
     if len(sys.argv) == 3 and sys.argv[1] == "--check-installed":
         verify_installed(setup.target_dir() / "pii-guard.exe", sys.argv[2])
         sys.exit(0)

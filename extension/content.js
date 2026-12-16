@@ -8,6 +8,9 @@
   const UNSCANNABLE = /\.(xls|xlsm|doc|ppt|png|jpe?g|gif|bmp|webp|tiff?|heic|zip|7z|egg|alz)$/i;
   const MAX_BYTES = 5 * 1024 * 1024;
   const SEND_BUTTON = /send|보내기|전송|제출/i;
+  const COMPOSER_SEND_ID = /^(?:send-button|composer-submit-button|composer-submit)$/i;
+  const SEND_WINDOW_MS = 15000;
+  const REQUEST_WARNING_MS = 9000;
   // 사이트별 입력창 (앞에 있는 것부터 찾는다). ChatGPT는 숨은 textarea가 함께 있어 편집기를 먼저 고른다
   const COMPOSERS = [
     "#prompt-textarea[contenteditable]", // ChatGPT (ProseMirror)
@@ -25,11 +28,11 @@
     return new Promise((resolve) => {
       try {
         chrome.runtime.sendMessage({ type: "pii-guard", payload }, (res) => {
-          if (chrome.runtime.lastError || !res) resolve({ ok: false, connection: false, error: "pii-guard 확장 프로그램이 응답하지 않아 막았습니다. 페이지를 새로 고치십시오." });
+          if (chrome.runtime.lastError || !res) resolve({ ok: false, connection: false, error: "pii-guard 확장 프로그램이 응답하지 않아 막았습니다. 초안을 보관한 뒤 대화 탭을 다시 여세요." });
           else resolve(res);
         });
       } catch {
-        resolve({ ok: false, connection: false, error: "pii-guard 확장 프로그램이 응답하지 않아 막았습니다. 페이지를 새로 고치십시오." });
+        resolve({ ok: false, connection: false, error: "pii-guard 확장 프로그램이 응답하지 않아 막았습니다. 초안을 보관한 뒤 대화 탭을 다시 여세요." });
       }
     });
   }
@@ -50,6 +53,10 @@
   // ── 알림과 검토 ──
   let ui = null;
   let closeReview = null;
+  let lastSend = -Infinity;
+  let lastRequestWarning = -Infinity;
+  let requestWarning;
+  let requestBlocks = 0;
   function panel() {
     if (ui) return ui;
     const hostEl = document.createElement("pii-guard-ui");
@@ -60,6 +67,7 @@
              display:flex;flex-direction:column;gap:8px;align-items:flex-end;max-width:min(440px,calc(100vw - 32px))}
         .note{background:#1f2937;color:#fff;padding:10px 12px;border-radius:8px;box-shadow:0 4px 16px #0003;white-space:pre-wrap}
         .note.warn{background:#9f1239}.note.ok{background:#065f46}
+        .request-status{flex-basis:100%;color:#9f1239}
         .tool{display:flex;flex-wrap:wrap;gap:6px;align-items:center;background:#fff;border:1px solid #d1d5db;border-radius:12px;padding:6px 10px;color:#374151}
         .dot{width:8px;height:8px;border-radius:50%;background:#9ca3af}.dot.on{background:#047857}.dot.off{background:#be123c}.dot.warn{background:#a16207}
         button{font:inherit;border:1px solid transparent;background:#eef2ff;color:#3730a3;border-radius:6px;padding:4px 10px;cursor:pointer}
@@ -79,7 +87,7 @@
         <div class="notes" aria-live="polite"></div>
         <div class="diagnosis note" role="status" hidden></div>
         <div class="reply note" role="status" hidden></div>
-        <div class="tool"><span class="dot" aria-hidden="true"></span><span class="state" role="status">pii-guard 연결 확인 중</span><button type="button" class="refresh">새로고침</button><button type="button" class="diagnose">연동 점검</button><button type="button" class="inspect">답변 검사</button><button type="button" class="view">실명 보기</button><button type="button" class="copy">실명 복사</button></div>
+        <div class="tool"><span class="dot" aria-hidden="true"></span><span class="state" role="status">pii-guard 연결 확인 중</span><button type="button" class="refresh">새로고침</button><button type="button" class="diagnose">연동 점검</button><button type="button" class="inspect">답변 검사</button><button type="button" class="view">실명 보기</button><button type="button" class="copy">실명 복사</button><span class="request-status" role="status" hidden></span></div>
       </div>
       <dialog aria-labelledby="review-title" aria-describedby="review-info">
         <h2 id="review-title"></h2>
@@ -90,6 +98,7 @@
     (document.body || document.documentElement).appendChild(hostEl);
     ui = {
       notes: root.querySelector(".notes"),
+      requestStatus: root.querySelector(".request-status"),
       reply: root.querySelector(".reply"),
       dot: root.querySelector(".dot"),
       state: root.querySelector(".state"),
@@ -206,6 +215,7 @@
     box.textContent = message;
     panel().notes.appendChild(box);
     setTimeout(() => box.remove(), kind === "warn" ? 9000 : 6000);
+    return box;
   }
 
   function summary(counts) {
@@ -228,6 +238,11 @@
     const id = b.getAttribute("data-testid") || "";
     if (/send-button|composer-submit/i.test(id)) return true;
     return SEND_BUTTON.test(b.getAttribute("aria-label") || b.textContent || "");
+  }
+  function isComposerSendButton(button, ed) {
+    if (COMPOSER_SEND_ID.test(button.getAttribute("data-testid") || "")) return true;
+    const container = ed.closest("form, .input-area");
+    return Boolean(container?.contains(button));
   }
   function textOf(ed) {
     return ed.tagName === "TEXTAREA" ? ed.value : ed.innerText;
@@ -319,7 +334,12 @@
   }, true);
 
   // ── 보내기 ──
-  function guardSend(ed, resend) {
+  function guardSend(ed, replaySend, trusted) {
+    if (trusted) markSend();
+    function resend() {
+      if (trusted) markSend();
+      replaySend();
+    }
     return runAction(ed, async (action) => {
       if (!inspectorReady()) return;
       const text = action.text;
@@ -387,7 +407,7 @@
       } else {
         replay(ed, new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true }));
       }
-    });
+    }, e.isTrusted);
   }, true);
 
   window.addEventListener("click", (e) => {
@@ -407,7 +427,7 @@
     e.stopImmediatePropagation();
     guardSend(ed, () => {
       if (button.isConnected && composer() === ed) replay(button, new MouseEvent("click", { bubbles: true, cancelable: true }));
-    });
+    }, e.isTrusted && isComposerSendButton(button, ed));
   }, true);
 
   // ── 붙여넣기 ──
@@ -497,6 +517,7 @@
   let approvalPage = location.href;
 
   function resetApprovals() {
+    cancelPending();
     clearTimeout(approvalTimer);
     approvals.clear();
     approved.clear();
@@ -504,11 +525,29 @@
     ++replyRevision;
     clearTimeout(replyTimer);
     if (ui) replyStatus("");
+    lastSend = -Infinity;
+    lastRequestWarning = -Infinity;
+    requestWarning?.remove();
+    requestWarning = null;
+    requestBlocks = 0;
+    if (ui) {
+      ui.requestStatus.textContent = "";
+      ui.requestStatus.hidden = true;
+    }
     approvalPage = location.href;
   }
 
-  function discardExpiredApprovals() {
+  function checkPage() {
     if (approvalPage !== location.href) resetApprovals();
+  }
+
+  function markSend() {
+    checkPage();
+    lastSend = performance.now();
+  }
+
+  function discardExpiredApprovals() {
+    checkPage();
     clearTimeout(approvalTimer);
     const now = Date.now();
     let next = Infinity;
@@ -905,8 +944,25 @@
     } catch {
       return;
     }
-    notify(String(problem.message), "warn");
-    if (problem.code) call({ op: "note", code: String(problem.code) }); // 처리 기록(정해 둔 사유만)
+    checkPage();
+    if (problem?.code === "unreadable-request" || problem?.code === "check-failed") {
+      const reason = problem.code === "unreadable-request" ? "내용을 검사할 수 없는 요청" : "요청 검사 실패";
+      const status = panel().requestStatus;
+      status.textContent = `검사 불가 차단 ${++requestBlocks}건 · 최근 사유 ${reason}`;
+      status.hidden = false;
+      const now = performance.now();
+      if (!document.hidden && now - lastSend <= SEND_WINDOW_MS && now - lastRequestWarning >= REQUEST_WARNING_MS) {
+        lastRequestWarning = now;
+        requestWarning?.remove();
+        requestWarning = notify(`${reason} 때문에 차단했습니다. 초안과 첨부를 확인한 뒤 다시 보내세요.`, "warn");
+      }
+      call({ op: "note", code: problem.code });
+    } else if (problem?.code === "raw-upload") {
+      notify("승인한 가명 사본을 확인할 수 없어 막았습니다. 다시 첨부하고 확인하세요.", "warn");
+      call({ op: "note", code: problem.code });
+    } else if (problem?.code === "sensitive" && Number.isSafeInteger(problem.total) && problem.total > 0) {
+      notify(`보호할 항목 ${problem.total}건이 남아 있어 막았습니다. 초안과 첨부를 수정한 뒤 다시 보내세요.`, "warn");
+    }
   });
 
   // ── 연결·명부 상태 ──
@@ -952,9 +1008,7 @@
   });
   window.addEventListener("online", status);
   for (const event of ["pagehide", "popstate", "hashchange"]) window.addEventListener(event, resetApprovals);
-  window.addEventListener("pagehide", cancelPending);
-  window.addEventListener("popstate", cancelPending);
-  window.addEventListener("hashchange", cancelPending);
+  window.navigation?.addEventListener("currententrychange", checkPage);
   setInterval(() => {
     if (!document.hidden) status();
   }, 30000);

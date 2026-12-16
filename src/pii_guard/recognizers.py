@@ -456,6 +456,14 @@ _NOT_NAMES = frozenset(
 # "이상한·유지할·정상인"은 거르고 "이상민·유지민·조정훈"은 이름으로 받는다.
 _WORD_ENDINGS = frozenset("한할함히된될적인은는이가을를의도만에과와로중후전상")
 
+# 발신·수신 뒤의 통화 상태만 제외한다. 다른 이름 단서나 명부·기밀어 탐지에는 적용하지 않는다.
+_CALL_STATUS = re.compile(
+    r"(?<![가-힣])(?:발신|수신)(?:[ \t]*:[ \t]*|[ \t]+)"
+    r"(안[ \t]*(?:됨|돼요?|됩니다|되는|되네요|되고|되다가)|오류|장애|불가|실패|정상|가능)"
+    r"(?:입니다|이다|이거나|이며|이고|가|는|은|이|로|도|만|와|과)?(?![가-힣])"
+    rf"(?![ \t]+(?:님|씨|{_TITLES}(?:님)?)(?![가-힣]))"
+)
+
 
 def _looks_like_name(name: str) -> bool:
     if name in _NOT_NAMES or name.endswith("팀"):
@@ -491,10 +499,14 @@ class CueNameRecognizer(EntityRecognizer):
     def analyze(self, text, entities, nlp_artifacts=None):
         if PERSON not in entities:
             return []
+        call_status_ends = {m.start(1): m.end() for m in _CALL_STATUS.finditer(text)}
         results = []
         for rx in self._patterns:
             for m in rx.finditer(text):
                 name = m.group(1)
+                # 연락처가 이어질 때도 상태 문구 자체는 이름 후보에서만 뺀다.
+                if m.end(1) <= call_status_ends.get(m.start(1), -1):
+                    continue
                 # 조직 이름(정비팀)과 흔한 낱말은 이름이 아니다
                 if _looks_like_name(name):
                     results.append(RecognizerResult(PERSON, m.start(1), m.end(1), 0.7))

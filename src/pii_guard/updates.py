@@ -292,7 +292,7 @@ def _apply(release: _Release, *, manual: bool) -> str:
             return ""
         if not _confirm(
             f"PII Guard {release.version} 설치 파일의 크기와 SHA-256을 확인했습니다.\n\n"
-            "작업을 저장하고 AI 프로그램과 브라우저를 닫은 뒤 설치를 시작하세요. "
+            "대화 초안을 저장하고 진행 중인 검사를 마친 뒤 설치하세요. 이전 버전에서 파일 사용 중 안내가 뜨면 브라우저를 직접 종료하세요. "
             "Windows의 관리자 권한 확인(UAC)이 나오면 게시자를 확인하고 승인 여부를 선택하세요.\n\n"
             "설치를 시작할까요?"
         ):

@@ -66,10 +66,24 @@ def test_roster_names_are_found(analyzer, text, name):
         ("예금주: 김하늘", "김하늘"),
         ("정유진 010-1111-2222", "정유진"),
         ("오민재한테 고지서 발송", "오민재"),
+        ("발신 안지민", "안지민"),
+        ("수신 장애님", "장애님"),
+        ("수신 장애 대리", "장애"),
+        ("담당자: 안돼요", "안돼요"),
     ],
 )
 def test_names_outside_roster_with_cues(analyzer, text, name):
     assert (name, "PERSON") in found(analyzer, text)
+
+
+def test_call_status_does_not_mask_other_entities():
+    roster = Roster.from_lists(["오류"], [])
+    analyzer = build_analyzer(roster, confidential_terms=("장애",))
+    assert found(analyzer, "수신 장애, 발신 오류 접속 IP 192.0.2.123") == {
+        ("장애", "CONFIDENTIAL"),
+        ("오류", "PERSON"),
+        ("192.0.2.123", "IP_ADDRESS"),
+    }
 
 
 @pytest.mark.parametrize(
@@ -84,6 +98,13 @@ def test_names_outside_roster_with_cues(analyzer, text, name):
         "서울 지점과 부산 지점 실적을 비교했다.",
         "주문코드 ABCDEFGHJKLMNPRST 처리",  # 숫자 없는 17자리는 차대번호 아님
         "[이름_0002]님이 [전화_0001]로 연락함",  # 이미 바꾼 토큰은 다시 잡지 않는다
+        "한 자리 빼고 발신 안됨",
+        "수신 안돼요",
+        "발신 오류",
+        "발신: 불가",
+        "수신 장애",
+        "발신：오류가 반복됩니다",
+        "수신 안 돼요",
     ],
 )
 def test_ordinary_sentences_are_left_alone(analyzer, text):
