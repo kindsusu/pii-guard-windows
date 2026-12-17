@@ -7,6 +7,7 @@ import csv
 import io
 from collections import Counter
 from dataclasses import dataclass, field
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
@@ -295,20 +296,79 @@ def write_text(path: Path, text: str, encoding: str) -> None:
         fh.write(text)
 
 
-def _csv_rows(text: str, suffix: str) -> tuple[list[list[str]], str, str]:
-    # 첫 줄이 제목 한 칸일 수 있어 앞쪽 몇 줄을 함께 본다
-    head = text.split("\n", 10)[:10]
-    tabs, commas = sum(line.count("\t") for line in head), sum(line.count(",") for line in head)
-    delimiter = "\t" if suffix == ".tsv" or tabs > commas else ","
-    terminator = "\r\n" if "\r\n" in text else "\n"
-    rows = list(csv.reader(io.StringIO(text, newline=""), delimiter=delimiter))
-    return rows, delimiter, terminator
+def _csv_delimiter(text: str, suffix: str) -> str:
+    if suffix == ".tsv":
+        return "\t"
+    if suffix == ".txt":  # 텍스트 명부에는 기존 구분자 규칙을 유지한다.
+        head = text.split("\n", 10)[:10]
+        tabs, commas = sum(line.count("\t") for line in head), sum(line.count(",") for line in head)
+        return "\t" if tabs > commas else ","
+    if "\t" not in text:
+        return ","
+
+    def evidence(delimiter: str) -> tuple[int, int, int]:
+        reader = csv.reader(io.StringIO(text, newline=""), delimiter=delimiter, strict=True)
+        sample = []
+        try:
+            for row in islice(reader, 10):
+                if len(row) > 1:
+                    sample.append(row)
+        except csv.Error:
+            pass  # 이미 읽은 행만 구분자 판단에 사용하고 전체 검사는 선택한 형식으로 한다.
+        widths = Counter(map(len, sample))
+        labeled = max((sum(header_entity(cell) is not None for cell in row) for row in sample), default=0)
+        return labeled, max(widths.values(), default=0), len(sample)
+
+    # .csv 확장자로 저장한 탭 표도 지원하되 인용된 칸 안의 탭은 후보 행 수에 넣지 않는다.
+    return "\t" if evidence("\t") > evidence(",") else ","
 
 
-def _csv_text(rows: list[list[str]], delimiter: str, terminator: str) -> str:
+def _csv_records(text: str, delimiter: str, *, strict: bool = True) -> tuple[list[list[str]], list[str]]:
+    stream = io.StringIO(text, newline="")
+    reader = csv.reader(stream, delimiter=delimiter, strict=strict)
+    rows, endings = [], []
+    try:
+        for row in reader:
+            stop = stream.tell()
+            ending = ""
+            if text[stop - 2:stop] == "\r\n":
+                ending = "\r\n"
+            elif text[stop - 1] in "\r\n":
+                ending = text[stop - 1]
+            rows.append(row)
+            endings.append(ending)
+    except csv.Error:
+        raise ValueError("표의 인용부호 또는 셀 길이를 확인하세요. 표를 변환하지 않았습니다.") from None
+    return rows, endings
+
+
+def _csv_rows(text: str, suffix: str) -> tuple[list[list[str]], str, list[str]]:
+    delimiter = _csv_delimiter(text, suffix)
+    rows, endings = _csv_records(text, delimiter, strict=suffix != ".txt")
+    return rows, delimiter, endings
+
+
+def _csv_text(
+    original: list[list[str]], rows: list[list[str]], delimiter: str, endings: list[str], *, suffix: str,
+) -> str:
+    if len(rows) != len(original) or any(len(before) != len(after) for before, after in zip(original, rows)):
+        raise ValueError("변환 중 표의 행과 열 구조가 바뀌었습니다. 표를 저장하지 않았습니다.")
+
+    # writer는 줄바꿈 문자에 포함된 기호만 인용하므로 CR과 LF가 모두 있는 규칙으로 쓴다.
+    # 기록별 줄바꿈은 작성 후 바꿔 셀 내부 줄바꿈은 그대로 둔다.
     buffer = io.StringIO(newline="")
-    csv.writer(buffer, delimiter=delimiter, lineterminator=terminator).writerows(rows)
-    return buffer.getvalue()
+    writer = csv.writer(buffer, delimiter=delimiter, lineterminator="\r\n")
+    parts = []
+    for row, ending in zip(rows, endings, strict=True):
+        writer.writerow(row)
+        parts.append(buffer.getvalue()[:-2] + ending)
+        buffer.seek(0)
+        buffer.truncate()
+    text = "".join(parts)
+    parsed, parsed_delimiter, parsed_endings = _csv_rows(text, suffix)
+    if parsed_delimiter != delimiter or parsed != rows or parsed_endings != endings:
+        raise ValueError("변환 후 표의 행과 열 또는 셀 값이 달라졌습니다. 표를 저장하지 않았습니다.")
+    return text
 
 
 def has_labeled_table(text: str, suffix: str, max_rows: int = 30) -> bool:
@@ -326,19 +386,38 @@ def has_labeled_table(text: str, suffix: str, max_rows: int = 30) -> bool:
     return any(header_entity(v) for row in rows for v in row)
 
 
+def checked_pasted_table(before: str, after: str) -> str:
+    """재검사에서 탭·줄바꿈을 가명에 포함해 서로 다른 열이나 행이 합쳐지지 않게 한다."""
+    if before != after:
+        rows, delimiter, endings = _csv_rows(before, ".tsv")
+        output, sep, final_endings = _csv_rows(after, ".tsv")
+        if (delimiter != sep or endings != final_endings
+                or [len(row) for row in rows] != [len(row) for row in output]):
+            raise ValueError("추가 검사 중 표의 행과 열이 달라졌습니다. 파일로 확인하세요.")
+    return after
+
+
 def mask_pasted_table(analyzer: AnalyzerEngine, text: str, tokens: TokenMap) -> tuple[str, Counter] | None:
     """엑셀에서 복사한 것처럼 탭으로 나뉜 표 글이면 열·행 규칙으로 가린다. 표가 아니면 None."""
-    lines = text.split("\n")
-    if sum("\t" in line for line in lines) < 2 or not has_labeled_table(text, ".tsv"):
+    if text.count("\t") < 2 or sum("\t" in line for line in text.splitlines()) < 2:
+        return None
+    try:
+        rows, delimiter, endings = _csv_rows(text, ".tsv")
+    except ValueError:
+        # 일반 문장 속 탭·따옴표는 유지하고, 표 항목이 있는 입력만 구조 오류로 중단한다.
+        sample = csv.reader(io.StringIO(text, newline=""), delimiter="\t")
+        try:
+            labeled = any(header_entity(cell) for row in islice(sample, 30) for cell in row)
+        except csv.Error:
+            labeled = True
+        if labeled:
+            raise
+        return None
+    if not any(len(row) > 1 for row in rows) or not any(header_entity(cell) for row in rows[:30] for cell in row):
         return None
     report = FileReport("붙여넣은 표")
-    rows = [line.rstrip("\r").split("\t") for line in lines]
-    masked_rows = _Masker(analyzer, tokens, report).rows([[c if c != "" else None for c in r] for r in rows])
-    out = []
-    for line, new_row in zip(lines, masked_rows):
-        ending = "\r" if line.endswith("\r") else ""
-        out.append("\t".join("" if c is None else str(c) for c in new_row) + ending)
-    return "\n".join(out), report.stats.replaced
+    masked_rows = _Masker(analyzer, tokens, report).rows(rows)
+    return _csv_text(rows, masked_rows, delimiter, endings, suffix=".tsv"), report.stats.replaced
 
 
 # ── 변환 ──────────────────────────────────────────────────────────────
@@ -355,8 +434,8 @@ def mask_file(src: Path, dst: Path, analyzer: AnalyzerEngine, tokens: TokenMap) 
     text, encoding = read_text(src)
     if suffix in TABLE_SUFFIXES:
         report = FileReport("표(csv)")
-        rows, delimiter, terminator = _csv_rows(text, suffix)
-        masked = _csv_text(_Masker(analyzer, tokens, report).rows(rows), delimiter, terminator)
+        rows, delimiter, endings = _csv_rows(text, suffix)
+        masked = _csv_text(rows, _Masker(analyzer, tokens, report).rows(rows), delimiter, endings, suffix=suffix)
     elif suffix == ".md":
         report = FileReport("Markdown")
         masked = mask_markdown(text, _Masker(analyzer, tokens, report))
@@ -569,9 +648,9 @@ def restore_file(src: Path, dst: Path, tokens: TokenMap) -> RestoreStats:
         return streaming.restore_stream(src, dst, tokens)
     text, encoding = read_text(src)
     if suffix in TABLE_SUFFIXES:
-        rows, delimiter, terminator = _csv_rows(text, suffix)
-        rows = [[restore_text(v, tokens, stats) for v in row] for row in rows]
-        restored = _csv_text(rows, delimiter, terminator)
+        rows, delimiter, endings = _csv_rows(text, suffix)
+        restored_rows = [[restore_text(v, tokens, stats) for v in row] for row in rows]
+        restored = _csv_text(rows, restored_rows, delimiter, endings, suffix=suffix)
     else:
         restored = restore_text(text, tokens, stats)
     write_text(dst, restored, encoding)

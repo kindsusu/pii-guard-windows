@@ -14,7 +14,7 @@ import ctypes
 import json
 import os
 import secrets
-import shutil
+import tempfile
 import string
 import sys
 import time
@@ -155,26 +155,20 @@ class TokenMap:
             tm._legacy = payload["legacy"]
         return tm
 
-    def save(self, path: Path | None = None) -> Path:
+    def save(self, path: Path | None = None, *, recovering: bool = False) -> Path:
         """매핑표를 저장한다. 원본 파일이 없는 순간이 생기지 않도록 복사본을 남긴 뒤 바꿔 끼운다."""
         path = path or default_map_path()
         path.parent.mkdir(parents=True, exist_ok=True)
         blob = _dpapi(self.to_bytes(), protect=True)
-        tmp = path.with_suffix(f"{path.suffix}.{os.getpid()}.tmp")
-        tmp.write_bytes(blob)
-        # Windows에서는 다른 작업이 파일을 읽는 찰나에 바꿔 끼우기가 거부될 수 있어 잠깐 다시 시도한다
-        for attempt in range(20):
-            try:
-                if path.exists():  # 직전 판을 하나 남긴다
-                    shutil.copy2(path, path.with_suffix(path.suffix + ".bak"))
-                os.replace(tmp, path)
-                self._needs_upgrade = False
-                return path
-            except PermissionError:
-                if attempt == 19:
-                    tmp.unlink(missing_ok=True)
-                    raise
-                time.sleep(0.05)
+        latest, previous, older = backup_paths(path)
+        if not recovering and path.exists():
+            if previous.is_file():
+                _copy_generation(previous, older)
+            _copy_generation(path, previous)
+        # Keep a current encrypted copy, even when this is the first save.
+        _write_atomic(latest, blob)
+        _write_atomic(path, blob)
+        self._needs_upgrade = False
         return path
 
     @classmethod
@@ -183,6 +177,8 @@ class TokenMap:
         # Windows에서는 다른 작업이 파일을 바꿔 끼우는 찰나에 읽기가 거부될 수 있어 잠깐 다시 시도한다
         for attempt in range(20):
             if not path.exists():
+                if any(p.exists() for p in backup_paths(path)):
+                    raise OSError("매핑표가 없습니다. PII Guard에서 매핑표 복구를 실행하세요.")
                 return cls()
             try:
                 raw = path.read_bytes()
@@ -192,6 +188,41 @@ class TokenMap:
                     raise
                 time.sleep(0.05)
         return cls.from_bytes(_dpapi(raw, protect=False), allow_legacy=allow_legacy)
+
+
+def backup_paths(path: Path) -> tuple[Path, ...]:
+    return tuple(path.with_name(path.name + suffix) for suffix in (".latest", ".bak", ".bak2"))
+
+
+def _copy_generation(source: Path, target: Path) -> None:
+    stamp = source.stat().st_mtime_ns
+    _write_atomic(target, source.read_bytes())
+    os.utime(target, ns=(stamp, stamp))
+
+
+def _write_atomic(path: Path, blob: bytes) -> None:
+    # All copies are already protected. Never stage plaintext, even on a failed write.
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".mapping-", delete=False) as handle:
+        tmp = Path(handle.name)
+        try:
+            handle.write(blob)
+            handle.flush()
+            os.fsync(handle.fileno())
+        except Exception:
+            handle.close()
+            tmp.unlink(missing_ok=True)
+            raise
+    try:
+        for attempt in range(20):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError:
+                if attempt == 19:
+                    raise
+                time.sleep(0.05)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def default_map_path() -> Path:

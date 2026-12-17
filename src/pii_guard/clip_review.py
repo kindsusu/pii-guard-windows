@@ -12,7 +12,7 @@ from collections import Counter
 from dataclasses import dataclass
 
 from pii_guard import audit, clipboard
-from pii_guard.files import mask_pasted_table
+from pii_guard.files import checked_pasted_table, mask_pasted_table
 from pii_guard.masking import mask_text, text_chunks
 from pii_guard.tokens import PREFIX, TOKEN_RE, TokenMap, default_map_path, map_lock
 
@@ -88,13 +88,17 @@ def prepare() -> Preview:
     token_count = len(tokens)
 
     # Guard와 같은 순서로 붙여넣은 표를 처리한 뒤 나머지 문장을 검사한다.
-    text, counts = mask_pasted_table(analyzer, source[1], tokens) or (source[1], Counter())
+    table = mask_pasted_table(analyzer, source[1], tokens)
+    text, counts = table or (source[1], Counter())
     parts = []
     for _, chunk in text_chunks(text):
         masked, stats = mask_text(analyzer, chunk, tokens)
         parts.append(masked)
         counts.update(stats.replaced)
-    return Preview(source, "".join(parts), counts, tokens, token_count, map_revision, revision)
+    result = "".join(parts)
+    if table is not None:
+        result = checked_pasted_table(text, result)
+    return Preview(source, result, counts, tokens, token_count, map_revision, revision)
 
 
 def approve(preview: Preview, owner: int) -> str:

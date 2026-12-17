@@ -29,6 +29,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from pii_guard.aliases import AliasBatches, document_batch
+
 HOST_NAME = "pii_guard.native"
 PROTOCOL = 195
 MAX_MESSAGE_BYTES = 10 * 1024 * 1024  # 5MiB 첨부의 base64 변환 크기 포함
@@ -135,6 +137,7 @@ def send_response(stream, request_id: Any, response: dict) -> None:
 # ── 처리 ──────────────────────────────────────────────────────────────
 class Host:
     def __init__(self, guard=None, *, desktop=False):
+        self._aliases = AliasBatches()
         managed = guard is None
         if managed:
             from pii_guard.hooks import Guard
@@ -176,6 +179,7 @@ class Host:
                                       confidential_terms=config.get("confidential_terms", ()))
             guard = Guard(analyzer, config)
         self._converted.clear()
+        self._aliases = AliasBatches()
         self.guard, self._signature, self._status = guard, signature, status
 
     def handle(self, request: dict) -> dict:
@@ -257,7 +261,8 @@ class Host:
                 if request.get("format") is not None:
                     if site is None:
                         raise Blocked("파일을 첨부할 사이트를 확인할 수 없습니다.")
-                    out = self._layout_copy(request)
+                    with document_batch(self._aliases.select(request)):
+                        out = self._layout_copy(request)
                 else:
                     out = self.mask_file(str(request.get("name") or "file"), str(request.get("data") or ""))
                 if site:

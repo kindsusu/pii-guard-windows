@@ -422,6 +422,7 @@
         return;
       }
       rememberReviewed(action.text);
+      rememberRows(action.text);
       resend();
     }, ed);
   }
@@ -555,6 +556,7 @@
     clearTimeout(approvalTimer);
     approvals.clear();
     approved.clear();
+    rowReference = null;
     clearTimeout(tokenExpiry);
     ++replyRevision;
     clearTimeout(replyTimer);
@@ -630,11 +632,22 @@
       signature.every((byte, offset) => bytes[offset] === byte);
   }
 
+  function recoveryHint(layout) {
+    return layout ? "가린 부분은 사본에서 복원 불가 · 원본 보관" :
+      "정식 가명만 매핑표로 복원 가능 · 삭제된 인증정보 제외";
+  }
+
   async function maskFiles(files, action) {
+    const aliasBatch = Array.from(crypto.getRandomValues(new Uint8Array(16)),
+      byte => byte.toString(16).padStart(2, "0")).join("");
     const entries = [], problems = [];
     for (const [offset, file] of files.entries()) {
       if (!stillCurrent(action)) break;
       const index = offset + 1;
+      if (/\.pgbackup$/i.test(file.name)) {
+        problems.push("매핑표 백업은 첨부할 수 없습니다.");
+        continue;
+      }
       if (UNSCANNABLE.test(file.name) || /^image\//.test(file.type)) {
         problems.push("그림·압축·구형 오피스 파일은 가명 처리할 수 없어 제외했습니다.");
         call({ op: "note", code: "file-unscannable" });
@@ -651,7 +664,7 @@
       try {
         const data = await readBase64(file);
         if (!stillCurrent(action)) break;
-        res = await call({ op: "mask_file", name: file.name, data, ...(format ? { format, index } : {}) });
+        res = await call({ op: "mask_file", name: file.name, data, ...(format ? { format, index, aliasBatch } : {}) });
       } catch {
         res = { ok: false, error: "파일을 읽지 못했습니다." };
       }
@@ -686,7 +699,7 @@
       const fingerprint = { name: masked.name, size: masked.size, sha256 };
       const counts = summary(res.counts);
       entries.push({
-        label: [masked.name, extension === "pdf" ? `${res.pages}쪽` : "", counts].filter(Boolean).join(" · "),
+        label: [masked.name, extension === "pdf" ? `${res.pages}쪽` : "", counts, recoveryHint(extension)].filter(Boolean).join(" · "),
         file: masked,
         extension,
         ocr: res.ocr === true,
@@ -732,6 +745,7 @@
       }
       approveFiles(entries);
       for (const entry of entries) rememberReviewed(entry.text);
+      rememberRows(entries.map(entry => entry.text).join("\n"), true);
       attach(dt);
     }, editor);
   }
@@ -785,11 +799,64 @@
     clearTimeout(tokenExpiry);
     const now = Date.now();
     let next = Infinity;
+    if (rowReference) {
+      if (rowReference.until <= now || rowReference.until - now > APPROVED_MS) rowReference = null;
+      else next = Math.min(next, rowReference.until);
+    }
     for (const [token, expiry] of approved) {
       if (expiry <= now || expiry - now > APPROVED_MS) approved.delete(token);
       else next = Math.min(next, expiry);
     }
     if (next < Infinity) tokenExpiry = setTimeout(expireTokens, next - now);
+  }
+
+  // Compare only masked keys and a small set of fixed fields. Never keep source sentences.
+  let rowReference = null;
+  const rowIdentity = new RegExp("\\[" + PREFIX + "_[A-Z]{12}_\\d{4,}\\]|(?<![A-Za-z0-9_])[PTVFEMC][A-Z]{1,5}(?![A-Za-z0-9_])", "gu");
+  function rowFacts(text, layout) {
+    const rows = new Map();
+    for (const line of text.slice(0, MAX_REPLY).split(/\r?\n|[;；]|[,，]\s*(?=\[|[PTVFEMC][A-Z])/u)) {
+      const keys = (line.match(rowIdentity) || []).filter(k => layout || k.startsWith("["));
+      if (!keys.length || keys.length > 32) continue;
+      const decisions = line.replace(rowIdentity, " ").match(/미승인|승인|보류|거절|반려|취소|완료|대기|재신청|미지급|지급|미납|납부|반납|연체|환불|합격|불합격|\d[\d,]{0,16}\s*원/gu) || [];
+      if (keys.length === 1 && !decisions.length) continue;
+      for (const key of keys) {
+        const pair = keys.filter(k => k !== key).sort().join(" ");
+        const fact = pair + "|" + decisions.map(s => s.replace(/[,\s]/gu, "")).sort().join(" ");
+        if (!rows.has(key)) rows.set(key, []);
+        rows.get(key).push(fact);
+      }
+    }
+    return rows;
+  }
+
+  function rememberRows(text, layout = false) {
+    const rows = rowFacts(text, layout);
+    if (rows.size) {
+      rowReference = { rows, layout, until: Date.now() + APPROVED_MS };
+      expireTokens();
+    } else if (layout) rowReference = null;
+  }
+
+  function checkRows(text) {
+    if (approvalPage !== location.href) resetApprovals();
+    expireTokens();
+    if (!rowReference) return "";
+    const source = rowReference.rows;
+    const result = rowFacts(text, rowReference.layout);
+    if (!result.size) return ""; // Free summaries are not required to reproduce a table.
+    let missing = 0, duplicate = 0, changed = 0, added = 0;
+    for (const [key, facts] of source) {
+      const items = result.get(key) || [];
+      missing += Number(items.length < facts.length);
+      duplicate += Number(items.length > facts.length);
+      if (items.length && items.length === facts.length &&
+          [...items].sort().join("\n") !== [...facts].sort().join("\n")) changed++;
+    }
+    for (const key of result.keys()) if (!source.has(key)) added++;
+    const detail = [["연결·값 변경", changed], ["누락", missing], ["중복", duplicate], ["새 표식", added]]
+      .filter(([, n]) => n).map(([label, n]) => label + " " + n).join(", ");
+    return detail ? "행 대조 주의 · " + detail + " (최근 가명 자료 기준). 원본과 대조하세요." : "";
   }
 
   function rememberReviewed(text) {
@@ -882,6 +949,8 @@
     if (res.total) issues.push("보호할 항목 " + res.total + "건");
     if (res.unsafe || linked) issues.push("링크 또는 서식 주의");
     if (res.unknown || (res.tokens && !approvedFor(text))) issues.push("미확인 토큰");
+    const mismatch = checkRows(text);
+    if (mismatch) issues.push(mismatch);
     const subject = selection ? "선택 영역" : "최근 답변";
     replyStatus(subject + " · " + (issues.join(" · ") || "검출된 보호 항목 없음"), !!issues.length);
   }
@@ -917,7 +986,12 @@
       return;
     }
     if (!TOKEN.test(text)) {
-      notify("가명 토큰이 든 글을 먼저 선택하십시오.");
+      notify("정식 가명이 든 글을 선택하세요. 문서의 짧은 표식과 검게 가린 부분은 원본에서 확인하세요.");
+      return;
+    }
+    const mismatch = checkRows(text);
+    if (mismatch) {
+      replyStatus(mismatch + " PC의 행 대조에서 비교할 수 있습니다.", true);
       return;
     }
     const approvedTokens = approvedFor(text);

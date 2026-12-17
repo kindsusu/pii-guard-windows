@@ -15,6 +15,7 @@ import time
 import zlib
 
 from pii_guard import documents, files, ocr
+from pii_guard.aliases import current_aliases
 from pii_guard.detector import Span, detect
 from pii_guard.hooks import Blocked, MAX_SCAN_BYTES
 from pii_guard.masking import merge_spans
@@ -160,7 +161,7 @@ def _scan_auxiliary(guard, record, strict):
                 raise Blocked("한글 문서의 설정이나 개체 설명에 보호 항목이 있습니다. 해당 부분을 확인하세요.")
 
 
-def _redact_paragraph(guard, body, lo, hi, terms, missing, counts, strict):
+def _redact_paragraph(guard, body, lo, hi, terms, missing, counts, strict, aliases):
     text, positions = _paragraph(body[lo:hi])
     if not text.strip():
         return
@@ -175,12 +176,17 @@ def _redact_paragraph(guard, body, lo, hi, terms, missing, counts, strict):
         raise Blocked(_SECRET_ERROR)
     for span in merge_spans(hits):
         counts[PREFIX.get(span.entity, "정보")] += 1
-        for char, bounds in zip(text[span.start:span.end], positions[span.start:span.end]):
+        value = text[span.start:span.end]
+        offsets = positions[span.start:span.end]
+        if all(bounds and bounds[1]-bounds[0] == 2 for bounds in offsets):
+            replacement = aliases.cover(span.entity, value)
+        else:
+            # Preserve control codes and UTF-16 record lengths when the layout cannot hold the alias.
+            replacement = "".join("*" if char.isascii() else "■" for char in value)
+        for char, bounds in zip(replacement, offsets):
             if bounds:
                 start, end = bounds
-                # ASCII and wide characters have separate masking glyphs to limit reflow.
-                marker = "*" if char.isascii() else "■"
-                body[lo+start:lo+end] = marker.encode("utf-16-le") * ((end-start)//2)
+                body[lo+start:lo+end] = char.encode("utf-16-le") * ((end-start)//2)
 
 
 def _mask(raw, guard, deadline):
@@ -197,6 +203,7 @@ def _mask(raw, guard, deadline):
         raise Blocked(_HWP_ERROR)
     strict = guard.config.get("strict_protection", False)
     terms = _Terms()
+    aliases = current_aliases()
     before = _render_text(raw, deadline)
     if len(before) > 1_000_000:
         raise Blocked("한글 문서가 너무 큽니다. 필요한 부분만 나눠 주세요.")
@@ -236,7 +243,7 @@ def _mask(raw, guard, deadline):
         left -= len(content)
         for tag, lo, hi in _records(content, _BODY_TAGS):
             if tag == 67:
-                _redact_paragraph(guard, content, lo, hi, terms.values, missing, counts, strict)
+                _redact_paragraph(guard, content, lo, hi, terms.values, missing, counts, strict, aliases)
             else:
                 if tag == 71 and content[lo:lo+4][::-1].decode("ascii") not in _CONTROLS:
                     raise Blocked(_HWP_ERROR)

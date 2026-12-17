@@ -4,6 +4,7 @@ import subprocess
 import base64
 from collections import Counter
 from io import BytesIO
+import re
 from types import SimpleNamespace
 import sys
 from time import monotonic
@@ -101,6 +102,27 @@ def test_hwp_copy_preserves_rendered_tables_and_erases_private_streams(guard, mo
     assert "예시문서" in last_text and "사용기준" in last_text
     assert last_svg.count("<rect") == first_svg.count("<rect")
     assert b"synthetic private author" not in masked
+    assert re.search(r"(?<![A-Z])P[A-Z]+(?![A-Z])", last_text)
+
+
+def test_hwp_reuses_aliases_without_changing_text_record_lengths(guard):
+    phones = ("010-2345-6789", "010-5555-6789")
+    plates = ("12가3456", "34나5678")
+    text = " / ".join(f"연락처 {phones[i]}, 차량번호 {plates[i]}" for i in (0, 1, 0))
+    original = _node(_CREATE, extra_env={"SYNTHETIC_TEXT": text})
+    masked, preview, counts, review = mask_hwp(original, guard, monotonic()+45)
+    assert not review and counts == {"전화": 3, "차량번호": 3, "이름": 1}
+    before = _read(original, monotonic()+10)["BodyText/Section0"]
+    after = _read(masked, monotonic()+10)["BodyText/Section0"]
+    assert len(before) == len(after)
+    svg = _node(_REOPEN, raw=masked).decode()
+    rendered = "".join("".join(ElementTree.fromstring(svg).itertext()).split())
+    for value in (*phones, *plates):
+        assert value not in preview and value not in rendered
+        assert value.encode("utf-16-le") not in after
+    for kind in ("T", "V"):
+        labels = re.findall(rf"(?<![A-Z]){kind}[A-Z]+(?=\*)", rendered)
+        assert len(labels) == 3 and labels[0] == labels[2] != labels[1], rendered
 
 
 @pytest.mark.parametrize("mode", ["unsupported", "locked"])

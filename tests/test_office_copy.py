@@ -77,12 +77,14 @@ def test_word_styles_table_headers_split_text_and_metadata(guard, tmp_path):
         assert value.encode() not in xml and value not in result.text
     copy = Document(BytesIO(result.data))
     p = copy.paragraphs[0]
-    assert p.text == "예시 안내 ***-****-**** · 유효"
-    assert p.runs[1].bold and p.runs[2].italic and p.runs[1].text == "***-**"
+    alias = p.runs[1].text + p.runs[2].text
+    assert alias != PHONE and len(alias) == len(PHONE)
+    assert p.text == f"예시 안내 {alias} · 유효"
+    assert p.runs[1].bold and p.runs[2].italic and len(p.runs[1].text) == 6
     table = copy.tables[0]
     assert table.style.name == "Table Grid"
-    assert table.cell(1, 0).text == "■■■" and table.cell(1, 1).text == "항목 A"
-    assert "***" in copy.sections[0].header.paragraphs[0].text
+    assert table.cell(1, 0).text.startswith("P") and table.cell(1, 1).text == "항목 A"
+    assert copy.sections[0].header.paragraphs[0].text == f"연락처 {alias}"
     assert "문의" in copy.sections[0].footer.paragraphs[0].text
 
 
@@ -100,6 +102,11 @@ def test_slides_notes_chart_table_and_embedded_workbook(guard, tmp_path):
     data.add_series("실적", (8, 9))
     slide.shapes.add_chart(XL_CHART_TYPE.COLUMN_CLUSTERED, Inches(1), Inches(5),
                            Inches(6), Inches(2), data)
+    repeat = pres.slides.add_slide(pres.slide_layouts[6])
+    other = repeat.shapes.add_table(2, 2, Inches(1), Inches(2), Inches(6), Inches(2)).table
+    other.cell(0, 0).text, other.cell(0, 1).text = "성명", "구분"
+    other.cell(1, 0).text, other.cell(1, 1).text = PERSON, "항목 B"
+    repeat.notes_slide.notes_text_frame.text = "연락처 " + PHONE
     pres.save(path)
     result = redact_office(guard, path, path.name)
     parts = _zip(result.data)
@@ -111,9 +118,14 @@ def test_slides_notes_chart_table_and_embedded_workbook(guard, tmp_path):
     copy = Presentation(BytesIO(result.data))
     assert copy.slide_width == pres.slide_width and copy.slide_height == pres.slide_height
     layout, chart = copy.slides[0].shapes
-    assert layout.left == Inches(1) and layout.table.cell(1, 0).text == "■■■"
+    assert layout.left == Inches(1) and layout.table.cell(1, 0).text.startswith("P")
     assert layout.table.cell(1, 1).text == "정상" and chart.chart.series[0].values == (8, 9)
     assert "담당" in copy.slides[0].notes_slide.notes_text_frame.text
+    assert copy.slides[1].shapes[0].table.cell(1, 0).text == layout.table.cell(1, 0).text
+    alias = chart.chart.plots[0].categories[1].label
+    assert alias.startswith("T") and f"연락처 {alias}" in copy.slides[1].notes_slide.notes_text_frame.text
+    embedded = openpyxl.load_workbook(BytesIO(book))
+    assert embedded.active["A3"].value == alias
 
 
 def test_hwpx_table_and_preview(guard, tmp_path):
@@ -172,7 +184,7 @@ def test_native_only_authorizes_reencoded_same_format_copy(guard, tmp_path):
     assert answer["mime"] == OFFICE_MIME[".xlsx"] and not answer["ocr"]
     copy = base64.b64decode(answer["data"])
     reopened = openpyxl.load_workbook(BytesIO(copy))
-    assert reopened.active["A2"].value == "***-****-****" and reopened["숨김"]["A1"].value != EMAIL
+    assert reopened.active["A2"].value.startswith("T") and reopened["숨김"]["A1"].value != EMAIL
     for data, ok in [(raw, False), (copy[:-1]+b"x", False), (copy, True)]:
         fp = dict(size=len(data), name=answer["name"], sha256=hashlib.sha256(data).hexdigest())
         assert host.handle(dict(op="check", site="chatgpt.com", text="", fileCount=1,
@@ -184,12 +196,14 @@ def test_native_only_authorizes_reencoded_same_format_copy(guard, tmp_path):
     assert not denied["ok"] and "data" not in denied and "엄격 보호" in denied["error"]
 
 
-@pytest.mark.parametrize("change", ["macro", "external", "doctype", "alias", "secret", "bad"])
+@pytest.mark.parametrize("change", ["macro", "external", "doctype", "alias", "secret", "table-secret", "bad"])
 def test_unsafe_files_fail_without_fallback(guard, tmp_path, change):
     path = tmp_path / "document.docx"
     doc = _document()
     if change == "secret":
         doc.add_paragraph("기밀예제단어")
+    elif change == "table-secret":
+        doc.tables[0].cell(1, 0).text = "기밀예제단어"
     doc.save(path)
     parts = _zip(path.read_bytes())
     if change == "macro":

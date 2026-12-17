@@ -12,6 +12,7 @@ from openpyxl.utils.escape import escape, unescape
 from openpyxl.utils.cell import coordinate_from_string, column_index_from_string
 
 from pii_guard import files
+from pii_guard.aliases import LayoutAliases, current_aliases
 from pii_guard.hooks import Blocked
 from pii_guard.tokens import SECRET_REDACTION
 from pii_guard.office_copy import LayoutMask
@@ -31,9 +32,11 @@ _ENGLISH_FIELDS = {
     "creditcardnumber": "카드번호", "password": "비밀번호",
 }
 _FORMULA_LITERAL = re.compile(r'"(?:[^"]|"")*"')
+_FORMULA_REFERENCE = re.compile(r"""(?:"(?:[^"]|"")*"|'(?:[^']|'')*'!?|(?<![\w.'\]])[\w.]+!)""")
 _HEADER_CODE = re.compile(r'(&"(?:[^"]|"")*"|&\[\w+\]|&\d{1,3}|&[A-Z]|&&)')
 _CELL = re.compile(r"^[A-Z]{1,3}[1-9][0-9]{0,6}$")
 _ISSUE = "개인정보가 포함된 엑셀 수식 또는 표 이름을 확인해 주세요."
+_STRUCTURE = "가명 사본의 엑셀 시트, 셀 또는 수식 구조가 원본과 일치하지 않습니다."
 
 
 def _parse(raw):
@@ -184,15 +187,21 @@ def _check(guard, text):
 
 
 def _rename_formula(value, names):
-    if not value:
+    if not value or not names:
         return value
-    for old, new in names.items():
-        escaped = old.replace("'", "''")
-        quoted = "'"+escaped+"'!"
-        value = re.sub(re.escape(quoted), lambda _: "'"+new+"'!", value, flags=re.I)
-        if re.fullmatch(r"[\w.]+", old):
-            value = re.sub(r"(?<![\w.'])"+re.escape(old)+r"!", lambda _: "'"+new+"'!", value, flags=re.I)
-    return value
+
+    def replace(match):
+        token = match.group()
+        if token.startswith('"') or not token.endswith("!") or (
+                match.start() and value[match.start()-1] in ":]"):
+            return token
+        name = token[:-1]
+        if name.startswith("'"):
+            name = name[1:-1].replace("''", "'")
+        renamed = names.get(name.casefold())
+        return "'" + renamed.replace("'", "''") + "'!" if renamed else token
+
+    return _FORMULA_REFERENCE.sub(replace, value)
 
 
 def _check_formula(guard, value, renamed, known):
@@ -200,10 +209,7 @@ def _check_formula(guard, value, renamed, known):
         return value
     # Evaluate neither formula functions nor data connections. Formula inputs can include literal PII.
     # Do not interpret names inside quoted string literals as worksheet references.
-    fragments = _FORMULA_LITERAL.split(value)
-    quoted = _FORMULA_LITERAL.findall(value)
-    code = "".join(_rename_formula(part, renamed) + (quoted[i] if i < len(quoted) else "")
-                   for i, part in enumerate(fragments))
+    code = _rename_formula(value, renamed)
     if "[" in code and re.search(r"\[[^\]]+\][^!]*!", code):
         raise Blocked(_ISSUE)
     try:
@@ -224,7 +230,7 @@ def _check_formula(guard, value, renamed, known):
     strings = [val for val, string in literals if string]
     if len(strings) > 1 and (_check(guard, "".join(strings)) or _check(guard, " ".join(strings))):
         raise Blocked(_ISSUE)
-    if any(old.casefold() in code.casefold() for old in renamed):
+    if any(old in code.casefold() for old in renamed):
         # INDIRECT strings, 3D references and other nonlocal names cannot safely be rewritten.
         raise Blocked(_ISSUE)
     return code
@@ -236,6 +242,32 @@ def _record_formula_nodes(node):
     }]
 
 
+def _structure(root, q, renames):
+    """Snapshot formula positions and bodies, including shared/array formula metadata."""
+    tree = root.getroottree()
+    sheets = []
+    for node in root.findall(q+"sheets/"+q+"sheet"):
+        attrs = dict(node.attrib)
+        attrs["name"] = renames.get(attrs["name"].casefold(), attrs["name"])
+        sheets.append(attrs)
+    rows = [
+        (row.get("r"), tuple(cell.get("r") for cell in row.findall(q+"c")))
+        for row in root.findall(q+"sheetData/"+q+"row")
+    ]
+    formulas = []
+    for node in _record_formula_nodes(root):
+        if len(node):
+            raise Blocked(_STRUCTURE)
+        parent = node.getparent()
+        if parent is not None and parent.tag == q+"c":
+            position = (parent.get("r"), node.tag)
+        else:
+            position = tree.getelementpath(node)
+        formulas.append((position, dict(node.attrib), _rename_formula(node.text, renames)))
+    calculation = root.find(q+"calcPr")
+    return root.tag, sheets, rows, formulas, dict(calculation.attrib) if calculation is not None else None
+
+
 def _label(guard, masker, text):
     _check(guard, text)
     out = masker.text(text, "")
@@ -244,7 +276,7 @@ def _label(guard, masker, text):
     return out
 
 
-def _redact_sheet(root, q, strings, masker, guard, known):
+def _redact_sheet(root, q, strings, masker, guard, known, changed_cells):
     records, columns = _value_rows(root, q, strings)
     if not records:
         return set()
@@ -284,6 +316,7 @@ def _redact_sheet(root, q, strings, masker, guard, known):
                     if field:
                         changed_headers.add(str(raw))
                     known.setdefault(str(raw), str(value))
+                    changed_cells[cell] = str(raw)
                 if _check(guard, str(value)):
                     raise Blocked(_ISSUE)
             if raw != value or cell.get("t") == "s":
@@ -295,33 +328,47 @@ def _redact_sheet(root, q, strings, masker, guard, known):
 
 
 
-def _known_value(text, masker, guard, known, occurrences):
+def _known_value(text, masker, guard, known, occurrences, original=None):
     if not text:
         return text
     candidate = text.strip()
     replacement = known.get(candidate)
-    if replacement is not None and len(candidate) >= 2:
+    if replacement is not None and len(candidate) >= 2 and (original is None or original.strip() == candidate):
         return text.replace(candidate, replacement, 1)
     # Restrict inline substitution to name/number boundaries. Short contextual names
     # are compared exactly so that a fragment of an ordinary word is never changed.
     if occurrences:
-        text = occurrences.sub(lambda m: known[m.group()], text)
+        def replace(match):
+            value = match.group()
+            if original is not None and len(original) == len(text) and original[match.start():match.end()] != value:
+                # This match is an alias produced by the first pass, not another occurrence.
+                return value
+            return known[value]
+
+        text = occurrences.sub(replace, text)
     return _label(guard, masker, text)
 
 
-def _other_worksheet_values(root, q, masker, guard, known, occurrences):
+def _other_worksheet_values(root, q, masker, guard, known, occurrences, changed_cells):
     """Use the discovered values for repeated labels and secondary worksheet displays."""
     preview = []
+    last_row, displayed = None, 0
     for el in root.iter():
         tag = el.tag
         if tag == q+"c" and el.find(q+"f") is None:
             val = _value(el, q, ())
             if val is not None:
-                updated = _known_value(str(val), masker, guard, known, occurrences)
+                updated = _known_value(str(val), masker, guard, known, occurrences, changed_cells.get(el))
                 if updated != str(val):
                     _set_value(el, q, (), val, updated)
-                if len(preview) < 500:
-                    preview.append(updated)
+                if displayed < 500:
+                    current = el.getparent()
+                    if current is last_row and preview:
+                        preview[-1] += " | " + updated
+                    else:
+                        preview.append(updated)
+                    last_row = current
+                    displayed += 1
         elif tag in {q+"oddHeader", q+"evenHeader", q+"firstHeader",
                      q+"oddFooter", q+"evenFooter", q+"firstFooter"}:
             fields = _HEADER_CODE.split(el.text or "")
@@ -334,19 +381,19 @@ def _other_worksheet_values(root, q, masker, guard, known, occurrences):
     return preview
 
 
-def mask_workbook(parts, guard, counts):
+def mask_workbook(parts, guard, counts, *, aliases: LayoutAliases | None = None):
     """Update worksheet OOXML parts and return a preview containing only the redacted values."""
     try:
-        return _mask_workbook(parts, guard, counts)
+        return _mask_workbook(parts, guard, counts, current_aliases() if aliases is None else aliases)
     except Blocked:
         raise
     except (etree.XMLSyntaxError, ValueError, TypeError, IndexError, KeyError, OverflowError, InvalidOperation):
         raise Blocked(_INVALID) from None
 
 
-def _mask_workbook(parts, guard, counts):
+def _mask_workbook(parts, guard, counts, aliases):
     report = files.FileReport("XLSX")
-    masker = files._Masker(guard.analyzer, LayoutMask(), report)
+    masker = files._Masker(guard.analyzer, LayoutMask(aliases), report)
     workbook = _parse(parts["xl/workbook.xml"])
     q = _ns(workbook)
     sheets = workbook.findall(q+"sheets/"+q+"sheet")
@@ -359,17 +406,12 @@ def _mask_workbook(parts, guard, counts):
             while candidate.casefold() in distinct:
                 candidate += "_"
             distinct.add(candidate.casefold())
-            renamed[name] = candidate
-            sheet.set("name", candidate)
-    calc = workbook.find(q+"calcPr")
-    if calc is None:
-        calc = etree.Element(q+"calcPr")
-        tail = next((child for child in workbook if etree.QName(child).localname in {
-            "oleSize", "customWorkbookViews", "pivotCaches", "smartTagPr", "smartTagTypes",
-            "webPublishing", "fileRecoveryPr", "webPublishObjects", "extLst",
-        }), None)
-        workbook.append(calc) if tail is None else tail.addprevious(calc)
-    calc.set("fullCalcOnLoad", "1")
+            renamed[name.casefold()] = candidate
+    expected = {"xl/workbook.xml": _structure(workbook, q, renamed)}
+    for sheet in sheets:
+        name = sheet.attrib["name"]
+        if name.casefold() in renamed:
+            sheet.set("name", renamed[name.casefold()])
     roots = {"xl/workbook.xml": workbook}
     if "xl/calcChain.xml" in parts:
         path = "xl/calcChain.xml"
@@ -400,13 +442,15 @@ def _mask_workbook(parts, guard, counts):
             sst.attrib.pop(attr, None)
         roots[p] = sst
     known = {}
+    changed_cells = {}
     header_changes = set()
     for path, raw in parts.items():
         if re.fullmatch(r"xl/worksheets/[^/]+\.xml", path):
             root = _parse(raw)
             if _ns(root) != q or root.tag != q+"worksheet":
                 raise Blocked(_INVALID)
-            changes = _redact_sheet(root, q, strings, masker, guard, known)
+            expected[path] = _structure(root, q, renamed)
+            changes = _redact_sheet(root, q, strings, masker, guard, known, changed_cells)
             header_changes.update(changes)
             roots[path] = root
     if not any(path.startswith("xl/worksheets/") for path in roots):
@@ -422,26 +466,33 @@ def _mask_workbook(parts, guard, counts):
                 old = elem.get(key)
                 if old and (_label(guard, masker, old) != old or (key == "name" and (old in known or old in header_changes))):
                     raise Blocked(_ISSUE)
+            expected[path] = _structure(root, q, renamed)
             roots[path] = root
-        elif renamed and re.fullmatch(r"xl/charts/[^/]+\.xml", path):
-            roots[path] = _parse(raw)
+        elif re.fullmatch(r"xl/charts/[^/]+\.xml", path):
+            chart = _parse(raw)
+            expected[path] = _structure(chart, q, renamed)
+            roots[path] = chart
     if len(known) > 10_000 or sum(map(len, known)) > 512_000:
         raise Blocked("가릴 항목이 너무 많은 엑셀입니다. 필요한 시트를 나눠 주세요.")
     long_values = sorted((k for k in known if len(k) >= 4), key=len, reverse=True)
     occurrences = re.compile(r"(?<!\w)(?:"+"|".join(map(re.escape, long_values))+r")(?!\w)") if long_values else None
-    preview = []
+    preview, checked_parts = [], {}
     for path, root in roots.items():
         if path.startswith("xl/worksheets/"):
-            preview.extend(_other_worksheet_values(root, q, masker, guard, known, occurrences))
+            preview.extend(_other_worksheet_values(root, q, masker, guard, known, occurrences, changed_cells))
         for f in _record_formula_nodes(root):
             f.text = _check_formula(guard, f.text, renamed, known)
             if etree.QName(f).localname == "definedName" and _label(guard, masker, f.get("name", "")) != f.get("name"):
                 raise Blocked(_ISSUE)
-        parts[path] = _serialize(root)
+        data = _serialize(root)
+        if path in expected and _structure(_parse(data), q, {}) != expected[path]:
+            raise Blocked(_STRUCTURE)
+        checked_parts[path] = data
     if guard.config.get("strict_protection") and (
             report.stats.replaced.get("인증정보") or report.stats.replaced.get("기밀")):
         raise Blocked(_PRIVATE)
     counts.update(report.stats.replaced)
+    parts.update(checked_parts)
     # Each value has already been rechecked; unrelated cells must not turn into
     # a new name/value pair when constructing the host preview.
     return "\n\n".join(preview)[:100_000]

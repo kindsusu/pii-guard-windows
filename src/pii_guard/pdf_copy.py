@@ -12,7 +12,7 @@ import re
 import time
 import zlib
 
-from PIL import ImageChops, ImageDraw
+from PIL import Image, ImageChops, ImageDraw, ImageFont
 import pypdfium2 as pdf
 from reportlab.lib.utils import ImageReader
 from reportlab.pdfbase import pdfmetrics
@@ -20,6 +20,7 @@ from reportlab.pdfbase.cidfonts import UnicodeCIDFont
 from reportlab.pdfgen.canvas import Canvas
 
 from pii_guard import documents, files, ocr
+from pii_guard.aliases import current_aliases
 from pii_guard.detector import Span, detect
 from pii_guard.hooks import Blocked, Guard, MAX_SCAN_BYTES
 from pii_guard.masking import merge_spans
@@ -163,20 +164,23 @@ def _spans(guard, text, terms, missing, strict, *, from_image=False):
     return merge_spans(hits)
 
 
-def _cover(draw, image, boxes, hits, counts):
+def _cover(draw, image, boxes, hits, counts, *, candidates=None):
     covered = set()
     for hit in hits:
         group = list(dict.fromkeys(box for box in boxes[hit.start:hit.end] if box))
         if not group:
             raise Blocked(_POSITION)
         counts[PREFIX.get(hit.entity, "정보")] += 1
-        for l, t, r, b in _join_boxes(group):
+        joined = list(_join_boxes(group))
+        for l, t, r, b in joined:
             if l >= r or t >= b or r <= 0 or b <= 0 or l >= image.width or t >= image.height:
                 raise Blocked(_POSITION)
             # OCR은 단어 단위, 내장 글자는 글리프 단위. 안티앨리어싱 가장자리도 덮는다.
             rect = (l-2, t-2, r+2, b+2)
             draw.rectangle(rect, fill="black")
             covered.add(rect)
+            if candidates is not None and len(joined) == 1:
+                candidates.append((hit, group, rect))
     return covered
 
 
@@ -205,7 +209,44 @@ def _visible_ink(page, scale, image):
         return ImageChops.difference(image, background).convert("L")
 
 
-def _safe_lines(text, boxes, covered, size, ink):
+def _intersects(first, second):
+    l, t, r, b = first
+    x0, y0, x1, y1 = second
+    return l < x1 and t < y1 and r > x0 and b > y0
+
+
+def _draw_aliases(image, ink, text, candidates, covered, ocr_covered, aliases):
+    labels = {}
+    font = ImageFont.load_default()
+    occurrences = Counter(rect for _, _, rect in candidates)
+    for hit, glyphs, rect in candidates:
+        l, t, r, b = rect
+        if (l < 0 or t < 0 or r >= image.width or b >= image.height
+                or occurrences[rect] > 1
+                or any(_intersects(rect, other) for other in ocr_covered)
+                or any(other != rect and _intersects(rect, other) for other in covered)
+                or any(not ink.crop(glyph).getbbox() for glyph in glyphs)):
+            continue
+        label = aliases.label(hit.entity, text[hit.start:hit.end])
+        if not label:
+            continue
+        x0, y0, x1, y1 = font.getbbox(label)
+        width, height = x1-x0, y1-y0
+        magnification = min(3, (r-l-6)/width, (b-t-6)/height)
+        if magnification < 1 or (b-t) < 16:
+            continue
+        stencil = Image.new("L", (width, height))
+        ImageDraw.Draw(stencil).text((-x0, -y0), label, font=font, fill=255)
+        width, height = int(width*magnification), int(height*magnification)
+        stencil = stencil.resize((width, height), Image.Resampling.LANCZOS)
+        x, y = (l+r-width)//2, (t+b-height)//2
+        image.paste((255, 255, 255), (x, y, x+width, y+height), stencil)
+        start = next(i for i in range(hit.start, hit.end) if not text[i].isspace())
+        labels[start] = (label, (x, y, x+width, y+height))
+    return labels
+
+
+def _safe_lines(text, boxes, covered, size, ink, labels):
     """가려진 단어·중복 문자·쪽 밖 문자 모두 검색 레이어에서 제외한다."""
     words = []
     for match in re.finditer(r"\S+", text):
@@ -215,10 +256,16 @@ def _safe_lines(text, boxes, covered, size, ink):
             words = []
         safe, group = [], []
         for i in range(start, end):
+            if i in labels:
+                if safe:
+                    ls, ts, rs, bs = zip(*group)
+                    words.append((i, "".join(safe), (min(ls), min(ts), max(rs), max(bs))))
+                    safe, group = [], []
+                words.append((end, *labels[i]))
             l, t, r, b = boxes[i]
             if (l >= r or t >= b or l < 0 or t < 0 or r > size[0] or b > size[1] or
                     (ink is not None and not ink.crop((l, t, r, b)).getbbox()) or
-                    any(l < x1 and t < y1 and r > x0 and b > y0 for x0, y0, x1, y1 in covered)):
+                    any(_intersects(boxes[i], rect) for rect in covered)):
                 continue
             safe.append(text[i])
             group.append(boxes[i])
@@ -285,6 +332,7 @@ def _build(guard, doc, path, strict):
     deadline = time.monotonic() + 340
     terms = _table_terms(guard, path, strict)
     missing = set(terms)
+    aliases = current_aliases()
     cache, counts = {}, Counter()
     sizes, previews = [], []
     total = estimated = 0
@@ -329,17 +377,24 @@ def _build(guard, doc, path, strict):
                 # 비어 있는 사이 쪽은 크기와 순서만 보존한다. 글을 못 읽은 스캔은 자동 첨부 금지.
                 if image.getextrema() != ((255, 255),)*3:
                     raise Blocked("스캔 PDF의 글자를 읽지 못했습니다. 선명한 원본을 선택하세요.")
-            draw, covered = ImageDraw.Draw(image), set()
+            draw = ImageDraw.Draw(image)
+            covered, ocr_covered, candidates = set(), set(), []
             for layer_index, (value, coords) in enumerate(layers):
                 total += len(value)
                 if total > MAX_CHARS:
                     raise Blocked(_SPLIT)
                 hits = _spans(guard, value, terms, missing, strict, from_image=layer_index > 0)
-                covered.update(_cover(draw, image, coords, hits, counts))
+                if layer_index:
+                    ocr_covered.update(_cover(draw, image, coords, hits, counts))
+                else:
+                    covered.update(_cover(draw, image, coords, hits, counts, candidates=candidates))
+            covered.update(ocr_covered)
+            labels = (_draw_aliases(image, ink, text, candidates, covered, ocr_covered, aliases)
+                      if ink is not None else {})
             # 네이티브와 OCR이 겹치는 페이지에서는 같은 본문을 두 번 쓰지 않는다.
             selected = layers[1:] if hidden or not has_text else layers[:1]
             lines = [line for value, coords in selected
-                     for line in _safe_lines(value, coords, covered, image.size, ink)]
+                     for line in _safe_lines(value, coords, covered, image.size, ink, labels)]
             preview = "\n".join(" ".join(word for _, word, _ in line) for line in lines)
             if guard.find(preview):
                 raise Blocked("PDF 사본의 글자 검사에 실패했습니다. 해당 쪽을 확인하세요.")

@@ -15,6 +15,7 @@ from lxml import etree as ET
 from PIL import Image, ImageDraw, ImageOps
 
 from pii_guard import files, pdf_copy
+from pii_guard.aliases import LayoutAliases, current_aliases
 from pii_guard.hooks import Blocked, MAX_SCAN_BYTES
 from pii_guard.safe_document import _check_size
 from pii_guard.tokens import PREFIX
@@ -210,18 +211,17 @@ def _ancestor(node, label):
     return next((p for p in node.iterancestors() if _tag(p) == label), None)
 
 
-def _cover_text(value):
-    return "".join(c if c.isspace() or c == "-" else "■" if ord(c) > 127 else "*" for c in value)
-
-
 class LayoutMask:
     """Keep the original run boundaries even for identifiers split across styles."""
 
+    def __init__(self, aliases: LayoutAliases):
+        self.aliases = aliases
+
     def token_for(self, entity, value, *, numeric=False):
-        return _cover_text(value)
+        return self.aliases.cover(entity, value)
 
 
-def _mask_value(value, guard, counts):
+def _mask_value(value, guard, counts, aliases):
     if not value or not value.strip():
         return value
     hits = pdf_copy._spans(guard, value, {}, set(), guard.config.get("strict_protection"))
@@ -230,7 +230,7 @@ def _mask_value(value, guard, counts):
     chars = list(value)
     for hit in hits:
         counts[PREFIX.get(hit.entity, "정보")] += 1
-        chars[hit.start:hit.end] = _cover_text(value[hit.start:hit.end])
+        chars[hit.start:hit.end] = aliases.cover(hit.entity, value[hit.start:hit.end])
     return "".join(chars)
 
 
@@ -248,24 +248,31 @@ def _replace(fields, value):
         raise Blocked(_INVALID)
 
 
-def _tables(root, cells, guard, counts):
+def _tables(root, cells, guard, counts, aliases):
     report = files.FileReport("Office")
-    masker = files._Masker(guard.analyzer, LayoutMask(), report)
+    masker = files._Masker(guard.analyzer, LayoutMask(aliases), report)
+    strict = guard.config.get("strict_protection")
     for table in root.iter("{*}tbl"):
         grid = [[cells[c] for c in r if _tag(c) == "tc"] for r in table if _tag(r) == "tr"]
         if not grid:
             continue
         rows = [[_read(fields) for fields in row] for row in grid]
+        if strict:
+            # Check before applying table headings, which can relabel a cell's entire value.
+            for row in rows:
+                for value in row:
+                    if value.strip():
+                        pdf_copy._spans(guard, value, {}, set(), strict)
         for row, masked in zip(grid, masker.rows(rows), strict=True):
             for fields, value in zip(row, masked, strict=True):
                 if fields and _read(fields) != value:
                     _replace(fields, value)
     counts.update(report.stats.replaced)
-    if guard.config.get("strict_protection") and (counts["기밀"] or counts["인증정보"]):
+    if strict and (counts["기밀"] or counts["인증정보"]):
         raise Blocked(_SECRET)
 
 
-def _mask_xml(root, name, guard, counts):
+def _mask_xml(root, name, guard, counts, aliases):
     groups, cells = defaultdict(list), defaultdict(list)
     # Cell values and formula caches have their own typed spreadsheet pass.
     sheet = name.startswith(("xl/worksheets/", "xl/tables/")) or name in {
@@ -278,7 +285,7 @@ def _mask_xml(root, name, guard, counts):
                         "label", "comment", "hint", "placeholder", "tag", "authorName", "instr",
                         "formatCode", "prompt", "error", "display", "address", "location", "alias"} or (
                     attr == "name" and not sheet) or (attr == "val" and tag in {"alias", "tag", "name"}):
-                node.set(key, _mask_value(value, guard, counts))
+                node.set(key, _mask_value(value, guard, counts, aliases))
         if sheet:
             continue
         if tag in {"f", "formula"} and node.text and guard.find(node.text):
@@ -305,12 +312,12 @@ def _mask_xml(root, name, guard, counts):
             if cell is not None:
                 cells[cell].append((node, "tail"))
     if cells:
-        _tables(root, cells, guard, counts)
+        _tables(root, cells, guard, counts, aliases)
     preview = []
     last_row = None
     for fields in groups.values():
         value = _read(fields)
-        masked = _mask_value(value, guard, counts)
+        masked = _mask_value(value, guard, counts, aliases)
         if masked != value:
             if any(_tag(n) == "v" and (_ancestor(n, "numCache") is not None or
                                       _ancestor(n, "numLit") is not None) for n, _ in fields):
@@ -334,12 +341,12 @@ def _mask_xml(root, name, guard, counts):
     return "\n".join(preview)
 
 
-def _package(guard, raw, suffix, deadline, budget, nested=False):
+def _package(guard, raw, suffix, deadline, budget, aliases, nested=False):
     parts = _unpack(raw, suffix, budget)
     counts, snippets, review = Counter(), [], False
     if suffix == ".xlsx":
         from pii_guard.xlsx_copy import mask_workbook
-        snippets.append(mask_workbook(parts, guard, counts))
+        snippets.append(mask_workbook(parts, guard, counts, aliases=aliases))
     removed = _relationships(parts)
     for name, data in list(parts.items()):
         if time.monotonic() > deadline:
@@ -357,7 +364,7 @@ def _package(guard, raw, suffix, deadline, budget, nested=False):
             parts[name] = mask_image(data, ext, guard, counts, deadline)
             review = True
         elif ext == ".xlsx" and not nested and name.startswith(("word/embeddings/", "ppt/embeddings/")):
-            book = _package(guard, data, ext, deadline, budget, nested=True)
+            book = _package(guard, data, ext, deadline, budget, aliases, nested=True)
             parts[name] = book.data
             counts.update(book.counts)
             review |= book.ocr
@@ -365,7 +372,7 @@ def _package(guard, raw, suffix, deadline, budget, nested=False):
             root = _parse(data)
             _clean_xml(root, name, parts, removed[name])
             if name != "[Content_Types].xml":
-                masked = _mask_xml(root, name, guard, counts)
+                masked = _mask_xml(root, name, guard, counts, aliases)
                 if masked:
                     snippets.append(masked)
             parts[name] = _xml(root)
@@ -402,7 +409,7 @@ def redact_office(guard, path: Path, name: str) -> OfficeCopy:
             from pii_guard.hwp_copy import mask_hwp
             data, text, counts, review = mask_hwp(path.read_bytes(), guard, deadline)
             return OfficeCopy(data, text, dict(counts), review)
-        return _package(guard, path.read_bytes(), suffix, deadline, [48 * 1024 * 1024, 4096])
+        return _package(guard, path.read_bytes(), suffix, deadline, [48 * 1024 * 1024, 4096], current_aliases())
     except Blocked:
         raise
     except Exception:

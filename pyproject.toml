@@ -1,6 +1,6 @@
 [project]
 name = "pii-guard"
-version = "2.0.1"
+version = "2.1.0"
 description = "AI에 보내기 전 개인정보를 PC에서 가명 토큰으로 바꾸고 결과를 복원하는 도구"
 requires-python = ">=3.12,<3.13"
 license = "MIT"
@@ -15,6 +15,7 @@ dependencies = [
     "reportlab>=4.4.10,<5",
     "regex>=2023.0",
     "pillow>=10",
+    "cryptography>=44,<51",
     "pystray>=0.19.5; sys_platform == 'win32'",
 ]
 

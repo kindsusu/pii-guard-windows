@@ -33,10 +33,10 @@ function Confirm-AutoUpdate([string]$Expected) {
     if ($LASTEXITCODE -or $actual -cne $Expected) { throw "Unexpected automatic update preference: $actual" }
     Write-Host "Verified automatic updates $Expected (installed application)."
 }
-$old = Join-Path $env:RUNNER_TEMP 'PII-Guard-Setup-2.0.0.exe'
+$old = Join-Path $env:RUNNER_TEMP 'PII-Guard-Setup-2.0.1.exe'
 if ($env:CHECK_PREVIOUS_RELEASE -eq 'true') {
-    Invoke-WebRequest -Uri 'https://github.com/kindsusu/pii-guard-windows/releases/download/v2.0.0/PII-Guard-Setup-2.0.0.exe' -OutFile $old
-    if ((Get-FileHash $old).Hash -ne '2ff4e7b293cdab1a86dc909a509fc8bb00cadc750ebe0b0af4c2f1d2caf0e89e') {
+    Invoke-WebRequest -Uri 'https://github.com/kindsusu/pii-guard-windows/releases/download/v2.0.1/PII-Guard-Setup-2.0.1.exe' -OutFile $old
+    if ((Get-FileHash $old).Hash -ne '82c7b8c2fe9928705cdeb99daa0e8e045c17a0a19bb48db9d11d468d7c26b88b') {
         throw "Previous installer digest mismatch"
     }
 }
@@ -80,7 +80,7 @@ if ((Test-Path $exe) -or (Test-Path $managed) -or (Get-FileHash $map).Hash -ne $
 if ($env:CHECK_PREVIOUS_RELEASE -eq 'true') {
     $env:PII_GUARD_HOME = Join-Path $env:RUNNER_TEMP 'previous-installer-profile'
     Invoke-Installer $old
-    Confirm-InstalledVersion '2.0.0'
+    Confirm-InstalledVersion '2.0.1'
     $settings = Join-Path $folder '설정.json'
     $settingsHash = (Get-FileHash $settings).Hash
     & $exe config --strict-protection on
@@ -112,7 +112,7 @@ if ($env:CHECK_PREVIOUS_RELEASE -eq 'true') {
     & $exe log --verify
     if ($LASTEXITCODE) { throw "Audit verification after upgrade failed" }
     Invoke-Installer (Join-Path $folder 'unins000.exe')
-    Write-Host "Verified upgrade from published 2.0.0 installer to $version including automatic updates and original token restoration."
+    Write-Host "Verified upgrade from published 2.0.1 installer to $version including automatic updates and original token restoration."
 }
 Write-Host "Installer verification complete. Install, reinstall, restore, uninstall, retained map."
 (Get-FileHash $file -Algorithm SHA256).Hash

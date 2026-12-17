@@ -3,11 +3,14 @@ import base64
 from contextlib import closing
 import hashlib
 import io
+import re
 
 from PIL import Image
 import pypdfium2 as pdf
 import pytest
 from reportlab.lib.utils import ImageReader
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.cidfonts import UnicodeCIDFont
 from reportlab.pdfgen.canvas import Canvas
 
 from pii_guard import Roster, build_analyzer, ocr, pdf_copy
@@ -75,12 +78,50 @@ def test_native_redacts_pixels_search_text_and_metadata(host, rotation):
                 position = aa.get_posconv(a)
                 rendered = bb.to_pil().convert("L")
                 offset = ta.get_text_range().index(PHONE)
-                for i in range(offset, offset + len(PHONE)):
-                    x0, y0, x1, y1 = pdf_copy._rectangle(position, ta.get_charbox(i))
-                    assert rendered.crop((x0, y0, x1, y1)).getextrema()[1] < 30
+                boxes = [pdf_copy._rectangle(position, ta.get_charbox(i))
+                         for i in range(offset, offset + len(PHONE))]
+                if rotation == 0:
+                    l, t, r, b = next(pdf_copy._join_boxes(boxes))
+                    assert rendered.crop((l, t, r, b)).getextrema() == (0, 255)
+                    assert rendered.crop((l, t, r, t+1)).getextrema()[1] < 30
+                    assert re.search(r"\bT[A-Z]+\b", res["preview"])
+                else:
+                    for box in boxes:
+                        assert rendered.crop(box).getextrema()[1] < 30
 
 
-def test_mixed_approval_requires_matching_data_name_and_site(host):
+def test_pdf_search_layer_reuses_customer_and_vehicle_aliases_across_pages(host):
+    names = ("김가상", "이가상")
+    plates = ("12가3456", "34나5678")
+    host = Host(Guard(build_analyzer(Roster.from_lists(list(names))), {}))
+    output = io.BytesIO()
+    font = "HYSMyeongJo-Medium"
+    pdfmetrics.registerFont(UnicodeCIDFont(font))
+    canvas = Canvas(output, pagesize=(360, 220))
+    for i in (0, 1, 0):
+        canvas.setFont(font, 20)
+        canvas.drawString(40, 150, f"성명 {names[i]}")
+        canvas.drawString(40, 100, f"차량번호 {plates[i]}")
+        canvas.showPage()
+    canvas.save()
+    result = submit(host, output.getvalue())
+    assert result["ok"], result
+    assert all(value not in result["preview"] for value in (*names, *plates))
+    with pdf.PdfDocument(base64.b64decode(result["data"])) as doc:
+        labels = []
+        for page in doc:
+            with closing(page), closing(page.get_textpage()) as tp:
+                search_text = tp.get_text_range()
+                assert all(value not in search_text for value in (*names, *plates))
+                labels.append(re.findall(r"\b[PV][A-Z]+\b", search_text))
+    assert all(len(page_labels) == 2 for page_labels in labels)
+    assert labels[0] == labels[2] and all(a != b for a, b in zip(labels[0], labels[1]))
+
+
+def test_mixed_approval_requires_matching_data_name_and_site(host, monkeypatch):
+    from pii_guard import tokens
+
+    monkeypatch.setattr(tokens, "_dpapi", lambda data, *, protect: data)
     raw = make_pdf()
     res = submit(host, raw)
     pdf_bytes = base64.b64decode(res["data"])

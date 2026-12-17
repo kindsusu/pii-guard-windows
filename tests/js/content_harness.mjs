@@ -170,7 +170,9 @@ function openPage(withInspector = true) {
     },
   });
   Object.assign(window, { getSelection: () => selected });
+  let clock = 1_000_000;
   const context = vm.createContext({
+    Date: { now: () => clock },
     document, window, crypto: globalThis.crypto, Event: BrowserEvent, MouseEvent: BrowserEvent, KeyboardEvent: BrowserEvent,
     ClipboardEvent: BrowserEvent, DragEvent: BrowserEvent, CustomEvent: BrowserEvent,
     HTMLInputElement: Input, HTMLTextAreaElement: TextArea, File, FileReader: Reader, DataTransfer, atob,
@@ -207,7 +209,7 @@ function openPage(withInspector = true) {
     location.href = href;
     navigation.dispatchEvent(new BrowserEvent("currententrychange"));
   }
-  return { editor, input, send, document, window, find, press, fire, fireTimer, sent, chosen, requested, copied, navigate,
+  return { expireReview: () => { clock += 31 * 60 * 1000; }, editor, input, send, document, window, find, press, fire, fireTimer, sent, chosen, requested, copied, navigate,
     handlers, setSession(active, dialog = false) { member = active; loginDialog = dialog; },
     select: (text) => { selected = text; }, advance: (ms) => { now += ms; } };
 }
@@ -296,6 +298,7 @@ async function reviewFile() {
   }
   assert.equal(app.find("dialog").open, true);
   assert.deepEqual(app.chosen, []);
+  assert.ok(app.find(".previews").textContent.includes("매핑표로 복원 가능"));
   assert.ok(app.find(".previews").textContent.includes(MASKED));
   assert.equal(app.find(".previews").textContent.includes(ORIGINAL), false);
   app.press(".cancel");
@@ -659,7 +662,48 @@ async function wrongDocumentResponseDoesNotAttach() {
   }
 }
 
+async function compareRelations() {
+  const app = openPage();
+  const other = TOKEN.replace("_0001", "_0002");
+  const rows = TOKEN + " 승인 12,000원\n" + other + " 보류";
+  app.handlers.mask_text = () => ({ok:true, text:rows, strict:false, total:2, counts:{"이름":2}});
+  app.handlers.inspect_reply = p => ({ok:true, total:0, tokens:(p.text.match(/이름_/g)||[]).length,
+    unknown:0, strict:false, unsafe:false});
+  app.editor.value = DRAFT;
+  app.fire(app.send, "click");
+  await tick();
+  if (app.find("dialog").open) app.press(".approve");
+  await tick();
+  assert.deepEqual(app.sent, [rows]);
+  for (const [reply, issue] of [
+    [rows.split("\n").reverse().join("\n"), null],
+    ["자유롭게 작성한 요약", null],
+    [other + " 승인 12,000원\n" + TOKEN + " 보류", "변경"],
+    [rows.replace("12,000","23,000"), "변경"],
+    [TOKEN + " 승인 12,000원", "누락"],
+    [rows.replace(other, TOKEN), "중복"],
+  ]) {
+    app.select(reply);
+    app.press(".inspect");
+    await tick();
+    const note = app.find(".reply").textContent;
+    assert(!note.includes(TOKEN));
+    if (!issue) assert(!note.includes("행 대조"));
+    else {
+      assert(note.includes(issue), note);
+      app.press(".view");
+      await tick();
+      assert(!app.requested.some(r => r.op === "restore_text"));
+    }
+  }
+  app.expireReview();
+  app.press(".inspect");
+  await tick();
+  assert(!app.find(".reply").textContent.includes("행 대조"));
+}
+
 const cases = [
+  compareRelations,
   editableAttachmentReviewAndLogout, wrongDocumentResponseDoesNotAttach,
   requestWarnings, replyRisks, failedChecks, strictReview, diagnose, reviewSend, editedDraft, editedInReview, reviewPastedText, reviewFile, oldHostFile, explicitRestore, healthChanges,
 ];

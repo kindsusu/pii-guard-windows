@@ -124,7 +124,7 @@ class Guard:
 
     def tokenize(self, value: Any) -> tuple[Any, Counter]:
         """값(문자열·목록·사전)의 개인정보를 매핑표 토큰으로 바꾼다. 모양은 그대로 둔다."""
-        from pii_guard.files import mask_pasted_table
+        from pii_guard.files import checked_pasted_table, mask_pasted_table
         from pii_guard.masking import mask_text, text_chunks
         from pii_guard.tokens import TokenMap, map_lock
 
@@ -146,7 +146,8 @@ class Guard:
                         masked, stats = mask_text(self.analyzer, chunk, tokens)
                         total.update(stats.replaced)
                         out.append(masked)
-                    return "".join(out)
+                    result = "".join(out)
+                    return checked_pasted_table(v, result) if table is not None else result
                 if isinstance(v, list):
                     return [walk(x) for x in v]
                 if isinstance(v, dict):
@@ -188,6 +189,8 @@ class Guard:
         return [_norm(p) for p in paths]
 
     def is_protected(self, path: Path) -> bool:
+        if path.suffix.lower() == ".pgbackup":
+            return True
         target = _norm(path)
         return any(_inside(target, p) for p in self.protected_paths())
 

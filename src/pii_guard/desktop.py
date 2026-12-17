@@ -153,6 +153,151 @@ def _read_review(path: Path) -> str:
     return text
 
 
+class RowCheckWindow:
+    def __init__(self, root):
+        from tkinter import Listbox, Toplevel, ttk
+        from tkinter.scrolledtext import ScrolledText
+
+        from pii_guard.row_check import FORMATS, MAX_INPUT_CHARS, MAX_ROWS
+
+        self.window = window = Toplevel(root)
+        window.title("행 대조")
+        window.minsize(700, 580)
+        window.geometry("860x690")
+        self.tables = ()
+        self.common_columns = ()
+        self.inputs = []
+        self.formats = []
+        frame = ttk.Frame(window, padding=14)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(frame, text=(
+            "제목 행을 포함한 원본과 AI 결과를 직접 붙여넣으세요. "
+            "가명본과 원본을 비교하려면 두 표에 값이 같은 고유 키가 있어야 합니다."
+        ), wraplength=645).pack(anchor="w")
+        ttk.Label(frame, text=(
+            f"표마다 {MAX_ROWS:,}행·{MAX_INPUT_CHARS:,}자 이하 · 이 창에서만 처리하며 내용을 저장하거나 전송하지 않습니다."
+        ), wraplength=645).pack(anchor="w", pady=(3, 7))
+
+        panels = ttk.Frame(frame)
+        panels.pack(fill="both", expand=True)
+        panels.rowconfigure(0, weight=1)
+        for index, title in enumerate(("원본", "AI 결과")):
+            panel = ttk.LabelFrame(panels, text=title, padding=5)
+            panel.grid(row=0, column=index, sticky="nsew", padx=3)
+            panels.columnconfigure(index, weight=1, uniform="row-check-input")
+            selector = ttk.Combobox(panel, values=("자동 감지", *FORMATS), state="readonly", width=14)
+            selector.current(0)
+            selector.pack(anchor="w", pady=(0, 4))
+            selector.bind("<<ComboboxSelected>>", self._reset_columns)
+            field = ScrolledText(panel, height=7, width=30, wrap="char", undo=False, exportselection=False)
+            field.pack(fill="both", expand=True)
+            field.bind("<<Modified>>", self._input_changed)
+            self.inputs.append(field)
+            self.formats.append(selector)
+
+        controls = ttk.Frame(frame)
+        controls.pack(fill="x", pady=8)
+        ttk.Button(controls, text="열 확인", command=self.read_columns).grid(row=0, column=0, sticky="w")
+        ttk.Label(controls, text="고유 키 열").grid(row=1, column=0, sticky="w", padx=(0, 8))
+        self.key = ttk.Combobox(controls, state="disabled", width=19)
+        self.key.grid(row=1, column=1, sticky="ew", padx=(0, 14), pady=(4, 0))
+        self.key.bind("<<ComboboxSelected>>", self._key_changed)
+        ttk.Label(controls, text="고정 열 (여러 개 선택 가능)").grid(row=0, column=2, sticky="w")
+        fixed_frame = ttk.Frame(controls)
+        fixed_frame.grid(row=1, column=2, sticky="ew", padx=(0, 14))
+        scroll = ttk.Scrollbar(fixed_frame, orient="vertical")
+        scroll.pack(side="right", fill="y")
+        self.fixed = Listbox(fixed_frame, height=3, width=28, selectmode="multiple",
+                             exportselection=False, yscrollcommand=scroll.set)
+        scroll.configure(command=self.fixed.yview)
+        self.fixed.pack(side="left", fill="x", expand=True)
+        self.fixed.bind("<<ListboxSelect>>", self._selection_changed)
+        self.compare = ttk.Button(controls, text="대조", command=self.compare_rows, state="disabled")
+        self.compare.grid(row=1, column=3, padx=(0, 8))
+        ttk.Button(controls, text="닫기", command=window.destroy).grid(row=1, column=4)
+
+        ttk.Label(frame, text="대조 결과").pack(anchor="w")
+        self.result = ScrolledText(frame, height=7, width=60, wrap="word", undo=False, exportselection=False)
+        self.result.pack(fill="both", expand=True)
+        self._show("두 표를 붙여넣은 뒤 열 확인을 누르세요.")
+        self.inputs[0].focus_set()
+
+    def _show(self, message):
+        self.result.configure(state="normal")
+        self.result.delete("1.0", "end")
+        self.result.insert("1.0", message)
+        self.result.configure(state="disabled")
+
+    def _reset_columns(self, _event=None):
+        self.tables = ()
+        self.common_columns = ()
+        self.key.set("")
+        self.key.configure(state="disabled", values=())
+        self.fixed.delete(0, "end")
+        self.compare.configure(state="disabled")
+        self._show("두 표를 붙여넣은 뒤 열 확인을 누르세요.")
+
+    def _input_changed(self, event):
+        if event.widget.edit_modified():
+            event.widget.edit_modified(False)
+            self._reset_columns()
+
+    def read_columns(self):
+        from pii_guard.row_check import MAX_INPUT_CHARS, parse_table
+
+        self._reset_columns()
+        tables = []
+        for role, field, selector in zip(("원본", "AI 결과"), self.inputs, self.formats):
+            field.edit_modified(False)
+            length = (field.count("1.0", "end-1c", "chars") or (0,))[0]
+            if length > MAX_INPUT_CHARS:
+                self._show(f"{role} · 판단 불가 · {MAX_INPUT_CHARS:,}자 이하를 붙여넣으세요.")
+                return
+            try:
+                table_format = selector.get()
+                tables.append(parse_table(field.get("1.0", "end-1c"),
+                                          None if table_format == "자동 감지" else table_format))
+            except ValueError as error:
+                self._show(f"{role} · {error}")
+                return
+        original, result = tables
+        self.common_columns = tuple(header for header in original.headers if header in result.headers)
+        if len(self.common_columns) < 2:
+            self._show("판단 불가 · 두 표에 같은 제목의 키 열과 고정 열이 필요합니다.")
+            return
+        self.tables = tuple(tables)
+        self.key.configure(state="readonly", values=self.common_columns)
+        self._show("두 표에 값이 같은 고유 키 열과 바뀌면 안 되는 고정 열을 선택하세요.")
+
+    def _key_changed(self, _event=None):
+        existing = {self.fixed.get(index) for index in self.fixed.curselection()}
+        key = self.key.get()
+        self.fixed.delete(0, "end")
+        for column in self.common_columns:
+            if column == key:
+                continue
+            self.fixed.insert("end", column)
+            if column in existing:
+                self.fixed.selection_set("end")
+        self._selection_changed()
+
+    def _selection_changed(self, _event=None):
+        ready = self.key.get() and self.fixed.curselection()
+        self.compare.configure(state="normal" if ready else "disabled")
+        self._show("선택한 열을 확인하고 대조를 누르세요." if ready else "대조할 고정 열을 선택하세요.")
+
+    def compare_rows(self):
+        from pii_guard.row_check import compare_tables, format_report
+
+        if any(field.edit_modified() for field in self.inputs):
+            self._reset_columns()
+            return
+        fixed = tuple(self.fixed.get(index) for index in self.fixed.curselection())
+        if self.tables and self.key.get() and fixed:
+            report = compare_tables(*self.tables, self.key.get(), fixed)
+            self._show(format_report(report))
+
+
 class Desktop:
     def __init__(self, root, *, output_root=None):
         from tkinter import BooleanVar, StringVar, filedialog, ttk
@@ -178,6 +323,8 @@ class Desktop:
         self.output_dir = StringVar(root, str(output_root or home_dir().parent / "pii-guard-output"))
         self.auto_update = BooleanVar(root, updates.enabled())
         self.review_window = None
+        self.row_check_window = None
+        self.recovery_window = None
         self.activity_window = None
 
         root.title("PII Guard")
@@ -207,6 +354,7 @@ class Desktop:
             ("폴더 복원", lambda: self.choose_input("restore", True)),
             ("OCR 가명 처리", lambda: self.choose_input("ocr")),
             ("원본과 가명본 비교", self.review),
+            ("매핑표 백업·복구", self.show_recovery),
         ):
             button = ttk.Button(files, text=label, command=handler)
             index = len(self.actions)
@@ -220,11 +368,12 @@ class Desktop:
             ("가명본 검토 후 복사", self.preview_clip),
             ("클립보드 복원", lambda: self.clip("restore")),
             ("답변 검사", self.inspect_reply),
+            ("행 대조", self.check_rows),
             ("월별 처리 현황", self.show_activity),
         )):
             button = ttk.Button(quick, text=label, command=handler)
-            button.grid(row=0, column=index, sticky="ew", padx=4, pady=3)
-            quick.columnconfigure(index, weight=1, uniform="quick")
+            button.grid(row=index // 3, column=index % 3, sticky="ew", padx=4, pady=3)
+            quick.columnconfigure(index % 3, weight=1, uniform="quick")
             self.actions.append(button)
 
         from pii_guard.protection import show_settings
@@ -388,6 +537,31 @@ class Desktop:
 
     def inspect_reply(self):
         self.submit(_inspect_clipboard_reply, tray=True)
+
+    def show_recovery(self):
+        from pii_guard.recovery_ui import show_recovery
+
+        if self.recovery_window and self.recovery_window.winfo_exists():
+            self.recovery_window.lift()
+            self.recovery_window.focus_set()
+            return
+        self.recovery_window = show_recovery(self.root)
+
+    def check_rows(self):
+        if self.root.state() == "withdrawn":
+            self.show()
+        if self.row_check_window and self.row_check_window.window.winfo_exists():
+            self.row_check_window.window.lift()
+            self.row_check_window.window.focus_set()
+            return
+        self.row_check_window = RowCheckWindow(self.root)
+        self.row_check_window.window.bind(
+            "<Destroy>", lambda event: self._close_row_check(event.widget), add="+",
+        )
+
+    def _close_row_check(self, widget):
+        if self.row_check_window and widget is self.row_check_window.window:
+            self.row_check_window = None
 
     def preview_clip(self):
         from pii_guard.clip_review import open_review
@@ -580,6 +754,7 @@ class Desktop:
             item("PII Guard 창 열기", self.show, default=True),
             item("가명본 검토 후 복사", self.preview_clip),
             item("답변 검사", self.inspect_reply),
+            item("행 대조", self.check_rows),
             item("월별 처리 현황", self.show_activity),
             item("클립보드 가명 처리 · Ctrl+Alt+M", self.clip, "mask"),
             item("클립보드 실명 복원 · Ctrl+Alt+R", self.clip, "restore"),
@@ -704,6 +879,26 @@ def self_test() -> int:
             finally:
                 assert clipboard.replace_text(clipboard.snapshot_text(), original[1], owner=owner, prepare=lambda: None)
             print("Verified Windows reply inspection without modifying the clipboard.")
+
+            row_button = next(button for button in app.actions if button.cget("text") == "행 대조")
+            row_button.invoke()
+            row_panel = app.row_check_window
+            row_panel.inputs[0].insert("1.0", "ID,고정\nA,1\nB,2")
+            row_panel.inputs[1].insert("1.0", "고정,ID\n2,B\n1,A")
+            root.update()
+            row_panel.read_columns()
+            row_panel.key.current(0)
+            row_panel._key_changed()
+            row_panel.fixed.selection_set(0)
+            row_panel._selection_changed()
+            row_panel.compare.invoke()
+            assert "고유 키로 대조한 행 2건" in row_panel.result.get("1.0", "end")
+            row_panel.inputs[1].insert("end", "\n3,C")
+            root.update()
+            assert row_panel.compare.instate(["disabled"])
+            row_panel.window.destroy()
+            assert app.row_check_window is None
+            print("Verified read-only row comparison and stale input invalidation.")
         icon = app.make_tray()
         assert "답변 검사" in {menu_item.text for menu_item in icon.menu}
         app.hotkeys.thread.start()
