@@ -596,6 +596,16 @@ async function requestWarnings() {
   assert.ok(!notes.textContent.includes(ORIGINAL));
 }
 
+// The file fingerprint runs in the WebCrypto thread pool. setImmediate turns
+// can finish before the digest, so wait for the actual review or rejection.
+async function waitForFileDecision(app) {
+  const end = Date.now() + 3000;
+  while (!app.find("dialog").open && !app.find(".notes").textContent) {
+    if (Date.now() >= end) assert.fail("No attachment review or rejection within 3s");
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+}
+
 async function editableAttachmentReviewAndLogout() {
   const app = openPage();
   const mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
@@ -610,9 +620,10 @@ async function editableAttachmentReviewAndLogout() {
   };
   app.input.files = [new File(["원본"], "source.DOCX")];
   app.fire(app.input, "input");
-  for (let i = 0; i < 20 && !app.find("dialog").open; ++i) await tick();
+  await waitForFileDecision(app);
   assert.equal(app.find("dialog").open, true);
   assert.match(app.find("#review-info").textContent, /그림/);
+  assert.match(app.find(".previews").textContent, /사본에서 복원 불가/);
   assert.deepEqual(app.chosen, []);
   app.press(".approve");
   await tick();
@@ -651,9 +662,10 @@ async function wrongDocumentResponseDoesNotAttach() {
     app.handlers.mask_file = () => ({...valid, ...change});
     app.input.files = [new File(["원본"], "source.pdf")];
     app.fire(app.input, "input");
-    for (let i = 0; i < 20 && !app.find("dialog").open; ++i) await tick();
+    await waitForFileDecision(app);
     assert.deepEqual(app.chosen, []);
     assert.equal(app.find("dialog").open, !Object.keys(change).length);
+    if (Object.keys(change).length) assert.match(app.find(".notes").textContent, /사본/);
     if (app.find("dialog").open) {
       app.press(".approve");
       await tick();
