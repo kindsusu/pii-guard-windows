@@ -125,6 +125,30 @@ def test_large_response_is_split_under_browser_limit(host):
     assert decode(stream)[0]["text"] == "가" * PIECE
 
 
+@pytest.mark.parametrize("source", ["bundle", "chrome", "edge", "other", "local"])
+def test_browser_update_after_first_ping_keeps_native_responsive(host, monkeypatch, source):
+    from pii_guard import native, updates
+
+    ids = {"bundle": native.DEFAULT_EXTENSION_ID, "chrome": native.CHROME_STORE_ID, "edge": native.EDGE_STORE_ID}
+    origin = None if source == "local" else "chrome-extension://" + ids.get(source, "a" * 32) + "/"
+    stdin, stdout = io.BytesIO(), io.BytesIO()
+    attempts = []
+
+    def start_check():
+        attempts.append(len(decode(io.BytesIO(stdout.getvalue()))))
+        raise OSError("simulated update failure")
+
+    monkeypatch.setattr(native, "Host", lambda: host)
+    monkeypatch.setattr(updates, "start_browser_check", start_check)
+    for i, op in enumerate(("diagnose", "ping", "ping", "diagnose"), 1):
+        write_message(stdin, {"id": i, "op": op})
+    stdin.seek(0)
+    assert native.run(stdin, stdout, origin=origin) == 0
+    assert attempts == ([2] if source in ids else [])
+    replies = decode(stdout)
+    assert len(replies) == 4 and all(reply["ok"] for reply in replies)
+
+
 def test_run_loop_round_trip(host, monkeypatch):
     import pii_guard.native as native
 

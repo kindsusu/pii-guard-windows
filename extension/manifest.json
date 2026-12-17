@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "PII Guard",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "Claude·ChatGPT·Gemini의 글과 파일을 이 PC에서 가리고, 답변의 개인정보·기밀과 링크를 검사합니다.",
   "icons": {
     "16": "icons/icon16.png",

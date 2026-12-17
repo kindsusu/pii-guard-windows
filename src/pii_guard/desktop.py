@@ -156,6 +156,7 @@ def _read_review(path: Path) -> str:
 class Desktop:
     def __init__(self, root, *, output_root=None):
         from tkinter import BooleanVar, StringVar, filedialog, ttk
+        from pii_guard import updates
 
         self.root = root
         self.dialog = filedialog
@@ -175,7 +176,7 @@ class Desktop:
         self.roster = StringVar(root, "명부 확인 중")
         self.shortcut_status = StringVar(root, "단축키 확인 중")
         self.output_dir = StringVar(root, str(output_root or home_dir().parent / "pii-guard-output"))
-        self.auto_update = BooleanVar(root, False)
+        self.auto_update = BooleanVar(root, updates.enabled())
         self.review_window = None
         self.activity_window = None
 
@@ -588,12 +589,6 @@ class Desktop:
         ))
 
     def start(self):
-        from pii_guard import updates
-
-        try:
-            self.auto_update.set(updates.enabled())
-        except OSError:
-            self.notice("자동 업데이트 설정을 읽지 못했습니다.")
         self.hotkeys.thread.start()
         self.icon = self.make_tray()
         self.tray_thread = Thread(target=self.run_tray, name="pii-guard-tray", daemon=True)

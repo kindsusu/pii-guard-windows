@@ -28,15 +28,21 @@ function Confirm-InstalledVersion([string]$Expected) {
     & $python tools\verify_published_update.py --check-installed $Expected
     if ($LASTEXITCODE) { throw "Unexpected installed version" }
 }
-$old = Join-Path $env:RUNNER_TEMP 'PII-Guard-Setup-1.9.7.exe'
+function Confirm-AutoUpdate([string]$Expected) {
+    $actual = & $exe update --status
+    if ($LASTEXITCODE -or $actual -cne $Expected) { throw "Unexpected automatic update preference: $actual" }
+    Write-Host "Verified automatic updates $Expected (installed application)."
+}
+$old = Join-Path $env:RUNNER_TEMP 'PII-Guard-Setup-2.0.0.exe'
 if ($env:CHECK_PREVIOUS_RELEASE -eq 'true') {
-    Invoke-WebRequest -Uri 'https://github.com/kindsusu/pii-guard-windows/releases/download/v1.9.7/PII-Guard-Setup-1.9.7.exe' -OutFile $old
-    if ((Get-FileHash $old).Hash -ne 'a3d6f3346cf049bab637e3a2930f00686a840ba4ebf12a63873b4f0cd268f889') {
+    Invoke-WebRequest -Uri 'https://github.com/kindsusu/pii-guard-windows/releases/download/v2.0.0/PII-Guard-Setup-2.0.0.exe' -OutFile $old
+    if ((Get-FileHash $old).Hash -ne '2ff4e7b293cdab1a86dc909a509fc8bb00cadc750ebe0b0af4c2f1d2caf0e89e') {
         throw "Previous installer digest mismatch"
     }
 }
 Invoke-Installer $file
 Confirm-InstalledVersion $version
+Confirm-AutoUpdate 'on'
 if (-not (Test-Path $exe) -or -not (Test-Path $managed)) { throw "Install incomplete" }
 $env:Path = "$env:SystemRoot\System32;$env:SystemRoot"
 $notices = Get-Content (Join-Path $folder 'THIRD-PARTY-NOTICES.txt') -Raw
@@ -51,6 +57,10 @@ $inputFile = Join-Path $env:RUNNER_TEMP 'synthetic.txt'
 if ($LASTEXITCODE) { throw "Mask failed" }
 $map = Join-Path $env:PII_GUARD_HOME 'tokenmap.bin'
 $before = (Get-FileHash $map).Hash
+$updateDir = Join-Path $env:PII_GUARD_HOME 'updates'
+New-Item -ItemType Directory -Force -Path $updateDir | Out-Null
+New-Item -ItemType File -Path (Join-Path $updateDir 'disabled') | Out-Null
+Confirm-AutoUpdate 'off'
 # Reproduce the metadata left by an older bundle without changing the user profile.
 $stale = Join-Path $folder '_internal\pii_guard-1.5.0.dist-info'
 New-Item -ItemType Directory -Path $stale -ErrorAction Stop | Out-Null
@@ -58,6 +68,7 @@ New-Item -ItemType Directory -Path $stale -ErrorAction Stop | Out-Null
 & $python tools\verify_published_update.py --idle-upgrade $file
 if ($LASTEXITCODE) { throw "Native connection blocked reinstallation" }
 Confirm-InstalledVersion $version
+Confirm-AutoUpdate 'off'
 & $exe restore (Join-Path $env:RUNNER_TEMP 'synthetic.masked.txt')
 if ($LASTEXITCODE) { throw "Restore after upgrade failed" }
 $restored = Join-Path $env:RUNNER_TEMP 'synthetic.restored.txt'
@@ -69,7 +80,7 @@ if ((Test-Path $exe) -or (Test-Path $managed) -or (Get-FileHash $map).Hash -ne $
 if ($env:CHECK_PREVIOUS_RELEASE -eq 'true') {
     $env:PII_GUARD_HOME = Join-Path $env:RUNNER_TEMP 'previous-installer-profile'
     Invoke-Installer $old
-    Confirm-InstalledVersion '1.9.7'
+    Confirm-InstalledVersion '2.0.0'
     $settings = Join-Path $folder '설정.json'
     $settingsHash = (Get-FileHash $settings).Hash
     & $exe config --strict-protection on
@@ -80,8 +91,10 @@ if ($env:CHECK_PREVIOUS_RELEASE -eq 'true') {
     '010-3344-5566' | Set-Content -Path $previousInput -Encoding utf8
     & $exe mask $previousInput
     if ($LASTEXITCODE) { throw "Previous installer mask failed" }
+    if (Test-Path (Join-Path $env:PII_GUARD_HOME 'updates\enabled')) { throw "Expected unconfigured profile" }
     Invoke-Installer $file
     Confirm-InstalledVersion $version
+    Confirm-AutoUpdate 'on'
     if ((Get-FileHash $settings).Hash -ne $settingsHash) { throw "Installer overwrote existing settings" }
     $origins = (Get-Content (Join-Path $folder 'native\pii_guard.native.json') -Raw | ConvertFrom-Json).allowed_origins
     foreach ($id in @('cbgnbnkcajfegcacinppmajoebdfploc', 'feckhiejbgkfnoeikdjeijeoeeganfbh')) {
@@ -99,7 +112,7 @@ if ($env:CHECK_PREVIOUS_RELEASE -eq 'true') {
     & $exe log --verify
     if ($LASTEXITCODE) { throw "Audit verification after upgrade failed" }
     Invoke-Installer (Join-Path $folder 'unins000.exe')
-    Write-Host "Verified upgrade from published 1.9.7 installer to $version including original token restoration."
+    Write-Host "Verified upgrade from published 2.0.0 installer to $version including automatic updates and original token restoration."
 }
 Write-Host "Installer verification complete. Install, reinstall, restore, uninstall, retained map."
 (Get-FileHash $file -Algorithm SHA256).Hash

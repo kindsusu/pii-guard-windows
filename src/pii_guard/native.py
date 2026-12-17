@@ -380,7 +380,7 @@ class Host:
         }
 
 
-def run(stdin=None, stdout=None) -> int:
+def run(stdin=None, stdout=None, *, origin: str | None = None) -> int:
     if stdin is None and sys.platform == "win32":
         read_next = _windows_reader(sys.stdin.buffer)
     else:
@@ -388,6 +388,7 @@ def run(stdin=None, stdout=None) -> int:
         read_next = lambda: read_message(stdin)
     stdout = stdout or sys.stdout.buffer
     host = None
+    check_updates = origin in {f"chrome-extension://{i}/" for i in DEFAULT_EXTENSION_IDS}
     while True:
         try:
             request = read_next()
@@ -397,7 +398,16 @@ def run(stdin=None, stdout=None) -> int:
             return 0
         if host is None:
             host = Host()
-        send_response(stdout, request.get("id"), host.handle(request))
+        reply = host.handle(request)
+        send_response(stdout, request.get("id"), reply)
+        if check_updates and request.get("op") == "ping" and reply.get("ok"):
+            check_updates = False
+            try:
+                from pii_guard import updates
+
+                updates.start_browser_check()
+            except OSError:
+                pass  # 업데이트 설정이나 실행 오류가 다음 보호 요청을 끊지 않게 한다.
 
 
 # ── 등록 ──────────────────────────────────────────────────────────────

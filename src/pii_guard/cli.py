@@ -577,6 +577,19 @@ def cmd_desktop(args) -> int:
     return desktop.main(hidden=args.hidden)
 
 
+def cmd_update(args) -> int:
+    from pii_guard import updates
+
+    if args.status:
+        print("on" if updates.enabled() else "off")
+    else:
+        try:
+            updates.automatic()
+        except updates.UpdateLaunched:
+            pass
+    return 0
+
+
 def cmd_explorer(args) -> int:
     from pii_guard.shell import execute
 
@@ -589,7 +602,7 @@ def main(argv: list[str] | None = None) -> int:
         # 브라우저가 확장 프로그램 주소 등 인자를 덧붙여 실행하므로 argparse를 거치지 않는다
         from pii_guard import native
 
-        return native.run()
+        return native.run(origin=argv[1] if len(argv) > 1 else None)
 
     # Windows에서 출력을 파일이나 파이프로 받으면 기본 코드 페이지가 한글을
     # 표현하지 못할 수 있다. native의 바이너리 통신은 위에서 별도로 처리한다.
@@ -610,6 +623,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--self-test", action="store_true")
     p.add_argument("--hidden", action="store_true")
     p.set_defaults(func=cmd_desktop)
+
+    p = sub.add_parser("update", help="자동 업데이트 설정 조회와 일일 확인")
+    mode = p.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--status", action="store_true", help="네트워크 연결 없이 켜짐(on) 또는 꺼짐(off) 표시")
+    mode.add_argument("--automatic", action="store_true", help="사용자 설정과 일일 제한에 따라 확인")
+    p.set_defaults(func=cmd_update)
 
     p = sub.add_parser("explorer", help="탐색기에서 선택한 파일이나 폴더 처리")
     p.add_argument("operation", choices=("mask", "restore"))

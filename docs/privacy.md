@@ -1,6 +1,6 @@
 # PII Guard 개인정보처리방침
 
-2026년 12월 17일 적용 · Windows용 PII Guard와 Chrome·Edge 확장 프로그램 2.0.0
+2026년 12월 17일 적용 · Windows용 PII Guard 2.0.0·2.0.1 및 Chrome·Edge 확장 프로그램 2.0.0·동봉판 2.0.1
 
 PII Guard는 사용자가 선택한 AI 서비스에 글이나 문서를 보내기 전에 개인정보를 가리고, 답변에 민감한 정보가 있는지 확인합니다. 이 작업은 사용자 PC에서 실행됩니다. 개발자는 검사 내용을 수집하거나 판매하지 않으며 광고에 사용하지 않습니다.
 
@@ -22,7 +22,7 @@ PII Guard는 사용자가 선택한 AI 서비스에 글이나 문서를 보내�
 
 사용자가 대화를 보내거나 첨부를 승인하면 선택한 AI 서비스가 내용을 처리합니다. 첨부 즉시 업로드될 수 있습니다. 탐지와 문자 인식에는 누락이 있을 수 있으므로 전송 전에 직접 확인하세요. 확장은 사이트 자체의 모든 통신을 통제하지 않습니다. 선택한 서비스의 데이터 처리에는 해당 서비스의 방침이 적용됩니다.
 
-PC 프로그램의 업데이트 확인과 다운로드는 GitHub에 연결합니다. GitHub에는 IP 주소 등 연결 정보가 전달될 수 있습니다. 업데이트 요청에 검사 내용, 명부, 매핑표, 처리 기록을 넣지 않습니다.
+PC 프로그램의 업데이트 확인과 다운로드는 GitHub에 연결합니다. PC 2.0.1부터 기본으로 켜지며 트레이 실행 또는 지원 확장 연결 시 계정별로 24시간에 한 번까지 자동으로 확인하고 새 설치 파일을 내려받습니다. PC 창에서 **자동 업데이트**를 해제할 수 있습니다. GitHub에는 IP 주소 등 연결 정보가 전달될 수 있습니다. 업데이트 요청에 검사 내용, 명부, 매핑표, 처리 기록을 넣지 않습니다.
 
 [프로젝트 문의](https://github.com/kindsusu/pii-guard-windows/issues)에는 실제 개인정보, 명부, 파일이나 화면 캡처를 올리지 마세요. 공개적으로 볼 수 있습니다.
 
@@ -32,4 +32,4 @@ PII Guard checks messages, pasted text, supported requests, attachments, AI repl
 
 The browser keeps attachment approvals in memory for up to five minutes. The local host checks copy fingerprints for up to ten minutes. Approved restoration tokens are valid on the page for up to thirty minutes. Windows keeps encrypted mappings, roster cache and protection settings, plus local activity records that can include counts, file labels and reasons. These files remain after uninstall. Removing the mapping prevents restoration. The bundled extension also saves local version information for updates.
 
-The AI service you choose receives what you send and may upload files immediately after approval. Review all copies because detection can miss information. GitHub may receive connection information when checking for updates. Please use the public project link above for questions and never post private data there.
+The AI service you choose receives what you send and may upload files immediately after approval. Review all copies because detection can miss information. Windows app 2.0.1 enables automatic checks and downloads by default. When you run the tray app or connect a supported extension, the app checks GitHub at most once every 24 hours per account. GitHub may receive connection information. You can turn off automatic updates in the Windows app. Please use the public project link above for questions and never post private data there.

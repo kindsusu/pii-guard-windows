@@ -9,6 +9,8 @@ import json
 import os
 import re
 import shutil
+import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -60,39 +62,79 @@ def _state_dir() -> Path:
     return home_dir() / "updates"
 
 
-def enabled() -> bool:
-    """이 Windows 사용자가 자동 확인을 켰는지 돌려준다."""
+def _marker(path: Path) -> bool:
     try:
-        return (_state_dir() / "enabled").is_file()
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISREG(mode):
+        raise OSError("업데이트 설정 파일을 확인할 수 없습니다.")
+    return True
+
+
+def enabled() -> bool:
+    """설정이 없는 계정은 기본으로 켠다. 명시적으로 끈 선택은 우선한다."""
+    folder = _state_dir()
+    try:
+        if _marker(folder / "disabled"):
+            return False
+        # 이전 버전은 자동 확인을 켠 경우에만 last-check를 기록했고,
+        # 이후 사용자가 껐을 때는 enabled 파일만 지웠다.
+        return _marker(folder / "enabled") or not _marker(folder / "last-check")
     except OSError:
         return False
 
 
 def set_enabled(value: bool) -> None:
     """자동 확인 설정만 저장한다. 이 호출에서는 네트워크에 접속하지 않는다."""
-    path = _state_dir() / "enabled"
-    if value:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.touch()
-    else:
-        path.unlink(missing_ok=True)
+    folder = _state_dir()
+    with map_lock(folder / "last-check", timeout=1):
+        on, off = folder / "enabled", folder / "disabled"
+        selected, other = (on, off) if value else (off, on)
+        if not _marker(selected):
+            selected.touch(exist_ok=False)
+        other.unlink(missing_ok=True)
 
 
 def _available() -> bool:
     return sys.platform == "win32" and not os.getenv("CI") and not os.getenv("GITHUB_ACTIONS")
 
 
+def _due(path: Path, now: int) -> bool:
+    if not _marker(path):
+        return True
+    try:
+        last = int(path.read_text(encoding="ascii"))
+    except (FileNotFoundError, ValueError):
+        return True
+    return not (last and now - _DAY < last < now + _DAY)
+
+
+def start_browser_check() -> None:
+    """설치판에서만 별도 프로세스로 확인한다. 네이티브 통신을 넘겨주지 않는다."""
+    if not getattr(sys, "frozen", False) or not _available() or not enabled():
+        return
+    if not _due(_state_dir() / "last-check", int(time.time())):
+        return
+    # 실행 시점에 설정과 일일 제한을 트레이와 같은 잠금 안에서 다시 확인한다.
+    subprocess.Popen(
+        [sys.executable, "update", "--automatic"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        close_fds=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+
+
 def _claim_daily_check() -> bool:
-    """여러 트레이가 떠 있어도 자동 확인 시도를 하루에 한 번만 기록한다."""
+    """트레이와 브라우저가 동시에 시작해도 계정당 하루 한 번만 확인한다."""
     path = _state_dir() / "last-check"
     with map_lock(path):
-        try:
-            last = int(path.read_text(encoding="ascii"))
-        except (OSError, ValueError):
-            last = 0
         now = int(time.time())
-        if last and now - _DAY < last < now + _DAY:
+        if not enabled() or not _due(path, now):
             return False
+        # 첫 자동 확인 뒤에도 기본값과 구버전의 끄기 기록을 구분한다.
+        marker = path.with_name("enabled")
+        if not _marker(marker):
+            marker.touch(exist_ok=False)
         temporary = path.with_suffix(".tmp")
         temporary.write_text(str(now), encoding="ascii")
         temporary.replace(path)

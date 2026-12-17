@@ -10,20 +10,23 @@ import pytest
 from pii_guard import updates
 
 BODY = b"mock installer x64"
-OFFER = "1.10.0"
+INSTALLED = "2.0.0"
+OFFER = "2.0.1"
 ASSET = f"PII-Guard-Setup-{OFFER}.exe"
-ASSET_URL = f"https://github.com/kindsusu/pii-guard-windows/releases/download/v{OFFER}/{ASSET}"
+RELEASE_DOWNLOAD = "https://github.com/kindsusu/pii-guard-windows/releases/download"
+ASSET_URL = f"{RELEASE_DOWNLOAD}/v{OFFER}/{ASSET}"
 
 
-def release_payload():
+def release_payload(offered=OFFER):
+    asset = f"PII-Guard-Setup-{offered}.exe"
     return {
-        "tag_name": f"v{OFFER}",
+        "tag_name": f"v{offered}",
         "draft": False,
         "prerelease": False,
         "published_at": "2026-12-12T00:00:00Z",
         "assets": [{
-            "name": ASSET,
-            "browser_download_url": ASSET_URL,
+            "name": asset,
+            "browser_download_url": f"{RELEASE_DOWNLOAD}/v{offered}/{asset}",
             "size": len(BODY),
             "state": "uploaded",
             "digest": f"sha256:{hashlib.sha256(BODY).hexdigest()}",
@@ -35,7 +38,7 @@ def release_payload():
 def app(tmp_path, monkeypatch):
     monkeypatch.setenv("PII_GUARD_HOME", str(tmp_path))
     monkeypatch.setattr(updates, "_available", lambda: True)
-    monkeypatch.setattr(updates, "version", lambda name: "1.2.0")
+    monkeypatch.setattr(updates, "version", lambda name: INSTALLED)
     events = []
 
     def open_asset(url, *, allow_cdn=False):
@@ -68,13 +71,110 @@ def test_successful_manual_update_confirms_download_then_launch(app):
     assert "SHA-256" in app[3][1] and "게시자" in app[3][1] and "UAC" in app[3][1]
 
 
-def test_automatic_update_is_inactive_until_opted_in_and_throttled(app, monkeypatch):
-    clock = [10 * updates._DAY]
-    monkeypatch.setattr(updates.time, "time", lambda: clock[0])
+@pytest.mark.parametrize("existing_profile", [False, True])
+def test_default_is_enabled_without_network(app, tmp_path, existing_profile):
+    if existing_profile:
+        (tmp_path / "config.json").write_text("{}", encoding="utf-8")
+        updates._state_dir().mkdir()
+    assert updates.enabled()
+    assert app == []
+
+
+def test_browser_starts_only_isolated_installed_updater_when_due(app, monkeypatch):
+    launches = []
+    monkeypatch.setattr(updates.subprocess, "Popen", lambda cmd, **kw: launches.append((cmd, kw)))
+    monkeypatch.setattr(updates.sys, "frozen", False, raising=False)
+    updates.start_browser_check()
+    monkeypatch.setattr(updates.sys, "frozen", True)
+    with monkeypatch.context() as ctx:
+        ctx.setattr(updates, "_available", lambda: False)
+        updates.start_browser_check()
+    updates.set_enabled(False)
+    updates.start_browser_check()
+    assert not launches
+    updates.set_enabled(True)
+    updates.start_browser_check()
+    assert len(launches) == 1 and not app
+    cmd, kw = launches[0]
+    assert cmd == [updates.sys.executable, "update", "--automatic"]
+    assert kw["close_fds"] and all(kw[s] == updates.subprocess.DEVNULL for s in ("stdin", "stdout", "stderr"))
+    assert updates._claim_daily_check()
+    updates.start_browser_check()
+    assert len(launches) == 1 and updates.automatic() == "" and app == []
+
+
+def test_browser_child_rechecks_preference_and_shares_tray_limit(app, capsys):
+    from pii_guard import cli
+
+    assert cli.main(["update", "--status"]) == 0
+    assert capsys.readouterr().out.strip() == "on" and not app
+    updates.set_enabled(False)
+    assert cli.main(["update", "--status"]) == 0
+    assert capsys.readouterr().out.strip() == "off"
+    assert cli.main(["update", "--automatic"]) == 0 and not app
+    updates.set_enabled(True)
+    assert cli.main(["update", "--automatic"]) == 0
+    assert [item[0] for item in app] == ["open", "open", "confirm", "launch"]
+    app.clear()
+    assert updates.automatic() == "" and not app
+
+
+def test_empty_legacy_enabled_marker_still_enables_updates(app):
+    state_dir = updates._state_dir()
+    state_dir.mkdir()
+    (state_dir / "enabled").touch()
+    assert updates.enabled()
+    assert app == []
+
+
+def test_legacy_last_check_without_enabled_marker_preserves_opt_out(app, monkeypatch):
+    monkeypatch.setattr(updates.time, "time", lambda: 10 * updates._DAY)
+    state_dir = updates._state_dir()
+    state_dir.mkdir()
+    (state_dir / "last-check").write_text(str(8 * updates._DAY), encoding="ascii")
     assert not updates.enabled()
     assert updates.automatic() == "" and app == []
     updates.set_enabled(True)
+    assert updates.enabled() and app == []
+    with pytest.raises(updates.UpdateLaunched):
+        updates.automatic()
+
+
+def test_explicit_opt_out_persists_without_a_previous_check(app, monkeypatch, tmp_path):
+    updates.set_enabled(False)
+    assert not (updates._state_dir() / "last-check").exists()
+    monkeypatch.setenv("PII_GUARD_HOME", str(tmp_path / "another-profile"))
     assert updates.enabled()
+    monkeypatch.setenv("PII_GUARD_HOME", str(tmp_path))
+    assert not updates.enabled()
+    assert updates.automatic() == "" and app == []
+    updates.set_enabled(True)
+    assert updates.enabled() and app == []
+    with pytest.raises(updates.UpdateLaunched):
+        updates.automatic()
+
+
+def test_explicit_opt_out_takes_precedence_over_leftover_enabled_marker(app):
+    updates.set_enabled(False)
+    state_dir = updates._state_dir()
+    state_dir.mkdir(exist_ok=True)
+    (state_dir / "enabled").touch()
+    assert not updates.enabled()
+    assert updates.automatic() == "" and app == []
+
+
+def test_manual_check_remains_available_after_opt_out(app):
+    updates.set_enabled(False)
+    assert updates.automatic() == "" and app == []
+    with pytest.raises(updates.UpdateLaunched):
+        updates.interactive()
+    assert [item[0] for item in app] == ["open", "confirm", "open", "confirm", "launch"]
+    assert not updates.enabled()
+
+
+def test_automatic_update_is_enabled_by_default_and_throttled(app, monkeypatch):
+    clock = [10 * updates._DAY]
+    monkeypatch.setattr(updates.time, "time", lambda: clock[0])
     with pytest.raises(updates.UpdateLaunched):
         updates.automatic()
     assert [item[0] for item in app] == ["open", "open", "confirm", "launch"]
@@ -91,14 +191,18 @@ def test_automatic_update_is_inactive_until_opted_in_and_throttled(app, monkeypa
     assert updates.automatic() == "" and app == []
 
 
-@pytest.mark.parametrize("current", ["1.10.0", "1.11.0", "2.0.0"])
+@pytest.mark.parametrize("current", [OFFER, "2.0.10", "2.1.0"])
 def test_downgrades_and_reinstalls_are_not_offered(current):
     assert updates._select_release(release_payload(), current) is None
 
 
+def test_multidigit_version_components_are_compared_numerically():
+    assert updates._select_release(release_payload("2.0.10"), "2.0.2").version == "2.0.10"
+
+
 @pytest.mark.parametrize("flags", [{"draft": True}, {"prerelease": True}, {"published_at": None}])
 def test_nonstable_unpublished_releases_are_not_offered(flags):
-    assert updates._select_release({**release_payload(), **flags}, "1.2.0") is None
+    assert updates._select_release({**release_payload(), **flags}, INSTALLED) is None
 
 
 @pytest.mark.parametrize(
@@ -119,7 +223,7 @@ def test_release_requires_exact_official_asset_and_digest(field, value):
     payload = release_payload()
     payload["assets"][0][field] = value
     with pytest.raises(updates._UpdateError):
-        updates._select_release(payload, "1.2.0")
+        updates._select_release(payload, INSTALLED)
 
 
 @pytest.mark.parametrize("provided", [BODY[1:], BODY + b"surplus", b"X" * len(BODY)])

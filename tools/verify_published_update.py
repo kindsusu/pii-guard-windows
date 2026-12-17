@@ -93,6 +93,7 @@ def verify(root: Path) -> None:
     subprocess.run([installer, "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-"],
                    check=True, timeout=240)
     verify_installed(exe, expected)
+    assert subprocess.check_output([exe, "update", "--status"], text=True, timeout=90).strip() == "on"
     assert updates.enabled() and token_map.read_bytes() == before
     subprocess.run([exe, "doctor"], check=True, timeout=120)
     subprocess.run([exe, "restore", masked], check=True, timeout=90)
