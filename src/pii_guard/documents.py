@@ -9,7 +9,9 @@ kordoc: https://github.com/chrisryugj/kordoc (MIT)
 
 from __future__ import annotations
 
+import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -24,7 +26,15 @@ class KordocMissing(RuntimeError):
     """kordoc이 설치되어 있지 않음."""
 
 
+class DocumentUnreadable(RuntimeError):
+    """읽을 수 있는 PDF 본문을 확인하지 못했다."""
+
+
+_IMAGE_PLACEHOLDER = re.compile(r"""!\[[^\]\n]*\]\((?:\\.|[^)\n])*\)""")
+_HTML_IMAGE = re.compile(r"<img\b[^>]*>", re.IGNORECASE)
+
 _CLI = Path("node_modules") / "kordoc" / "dist" / "cli.js"
+_LAYOUT_ARGS = ("--plain", "--no-images", "--ocr-mode", "off", "--table-format", "gfm", "--silent")
 
 
 def _bundle_dir() -> Path | None:
@@ -91,6 +101,28 @@ def _run(args: list[str]) -> bytes:
 def to_markdown(path: Path) -> str:
     """문서를 Markdown 글로 읽는다. 원문이 담긴 임시 파일을 남기지 않도록 화면 출력으로 받는다."""
     return _run([str(Path(path).resolve())]).decode("utf-8", errors="replace")
+
+
+def pdf_table_text(path: Path) -> str:
+    """좌표 기반 PDF 검사의 보조 입력. 스캔 쪽은 별도 좌표 OCR로 검사한다."""
+    result = _run([*_LAYOUT_ARGS, "--format", "json", str(path)])
+    try:
+        data = json.loads(result)
+        if data["success"] is not True or data["fileType"] != "pdf" or not isinstance(data["markdown"], str):
+            raise ValueError
+    except (KeyError, ValueError, TypeError, AttributeError):
+        raise DocumentUnreadable("PDF의 본문 추출 결과를 확인하지 못했습니다. 원본을 확인해 주세요.") from None
+    return _without_images(data["markdown"])
+
+
+def hwp_layout_text(path: Path) -> str:
+    """표의 원래 행과 열을 사용해 HWP 본문을 검사한다."""
+    text = _run([*_LAYOUT_ARGS, str(path)]).decode("utf-8", errors="strict")
+    return _without_images(text)
+
+
+def _without_images(text: str) -> str:
+    return _HTML_IMAGE.sub("", _IMAGE_PLACEHOLDER.sub("", text)).strip()
 
 
 def markdown_to_hwpx(markdown_file: Path, hwpx_file: Path) -> None:

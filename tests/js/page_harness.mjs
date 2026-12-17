@@ -1,9 +1,11 @@
 // page.js를 Node에서 돌려 지원 사이트의 요청 본문 검사와 첨부 전송을 확인한다.
 import fs from "node:fs";
 import vm from "node:vm";
+import path from "node:path";
 import { webcrypto } from "node:crypto";
 
-const src = fs.readFileSync(process.argv[2], "utf8");
+const src = fs.readFileSync(path.join(path.dirname(process.argv[2]), "session.js"), "utf8") + "\n" +
+  fs.readFileSync(process.argv[2], "utf8");
 const FILE_NAME = "고객명단.masked.txt";
 const CONTENT = "합성 가명 사본";
 const MODIFIED = "합성 다른 사본";
@@ -18,7 +20,12 @@ const sent = [];
 let native = "ok";
 let approval = "approved";
 let duringCheck = null;
+let member = true;
+let loginDialog = false;
 const document = {
+  querySelectorAll(selector) {
+    return selector.includes('input[type="password"]') ? (loginDialog ? [{}] : []) : (member ? [{}] : []);
+  },
   addEventListener: (type, handler) => ((listeners[type] ||= []).push(handler)),
   dispatchEvent: (event) => {
     if (event.type === "pii-guard:check") {
@@ -58,8 +65,11 @@ class MockXHR {
 
 const ctx = {
   document, CustomEvent, URL, URLSearchParams, FormData, Blob, File, Request, Response, TextDecoder,
-  setTimeout, clearTimeout, DOMException, AbortController, crypto: webcrypto,
-  location: { href: "https://gemini.google.com/app", origin: "https://gemini.google.com" },
+  setTimeout, clearTimeout, queueMicrotask, DOMException, AbortController, crypto: webcrypto,
+  location: {
+    href: "https://gemini.google.com/app",
+    get origin() { return new URL(this.href).origin; },
+  },
   fetch: async (input, init) => {
     const request = input instanceof Request ? input : new Request(input, init);
     const type = request.headers.get("Content-Type") || "";
@@ -110,7 +120,7 @@ const cases = {
 function result() {
   return {
     sent: sent.length === 1,
-    body: sent[0]?.body,
+    body: sent[0]?.body instanceof URLSearchParams ? sent[0].body.toString() : sent[0]?.body,
     blocked: [...blocked],
     checked: checked.map((req) => req.text).join("\n"),
     files: checked.flatMap((req) => req.files),
@@ -124,11 +134,15 @@ function reset() {
   approval = "approved";
   native = "ok";
   duringCheck = null;
+  member = true;
+  loginDialog = false;
+  ctx.location.href = "https://gemini.google.com/app";
 }
 
 const out = {};
 for (const [name, args] of Object.entries(cases)) {
   reset();
+  if (name === "chatgpt_json") ctx.location.href = "https://chatgpt.com/";
   if (name === "chatgpt_strict_upload") native = "strict";
   if (name === "chatgpt_no_approval") approval = "none";
   if (name === "native_check_failed") native = "failed";
@@ -175,6 +189,47 @@ for (const [name, mode] of [
   let rejection;
   try { await pending; } catch (error) { rejection = error; }
   out[name] = { ...result(), preservedReason: rejection === reason };
+}
+
+for (const transport of ["fetch", "xhr"]) {
+  const perform = async (target, body) => {
+    if (transport === "fetch") {
+      try { await ctx.fetch(target, {method: "POST", body}); } catch {}
+    } else {
+      const request = new MockXHR();
+      request.open("POST", target);
+      request.send(body);
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    return result();
+  };
+  const signIn = "https://chatgpt.com/auth/login?next=%2F%3Futm_content%3D180000000000";
+  const chat = "https://chatgpt.com/backend-api/f/conversation";
+  const auth = new URLSearchParams({email: "example@example.test", password: "samplevalue"});
+  reset();
+  ctx.location.href = signIn;
+  member = false;
+  out[`auth_${transport}`] = await perform(signIn, auth);
+  out[`auth_location_${transport}`] = ctx.location.href;
+  reset();
+  ctx.location.href = "https://chatgpt.com/";
+  loginDialog = true;
+  out[`modal_${transport}`] = await perform(signIn, auth);
+  reset();
+  ctx.location.href = "https://chatgpt.com/";
+  member = false;
+  out[`guest_${transport}`] = await perform(chat, "synthetic message");
+  reset();
+  ctx.location.href = "https://chatgpt.com/";
+  member = false;
+  out[`guest_upload_${transport}`] = await perform(UPLOAD, approvedFile());
+  reset();
+  ctx.location.href = "https://chatgpt.com/";
+  out[`background_${transport}`] = await perform("https://chatgpt.com/api/metadata", "010-1234-5678");
+  reset();
+  ctx.location.href = "https://chatgpt.com/";
+  duringCheck = () => { member = false; };
+  out[`logout_${transport}`] = await perform(chat, "synthetic message");
 }
 
 console.log(JSON.stringify(out));

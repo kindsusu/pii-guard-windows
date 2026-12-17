@@ -1,6 +1,7 @@
 """브라우저 확장 프로그램용 네이티브 연결. 가짜 데이터만 쓴다."""
 
 import base64
+import hashlib
 import io
 import json
 
@@ -63,6 +64,44 @@ def test_mask_file_text_and_blocked(host):
 
     image = host.handle({"op": "mask_file", "name": "사진.png", "data": base64.b64encode(b"\x89PNG").decode()})
     assert not image["ok"] and "그림" in image["error"]
+
+
+def test_approved_copy_is_bound_to_session_policy_and_time(host, monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from pii_guard import native
+
+    now = 100
+    monkeypatch.setattr(native, "time", SimpleNamespace(monotonic=lambda: now))
+    request = dict(op="mask_file", site="chatgpt.com", name="sample.txt",
+                   data=base64.b64encode(b"010-2222-3333").decode())
+    out = host.handle(request)
+    assert out["ok"]
+    data = base64.b64decode(out["data"])
+    item = dict(name=out["name"], size=len(data), sha256=hashlib.sha256(data).hexdigest())
+    check = dict(op="check", text="", site=request["site"], fileCount=1, files=[item], format="safe-copy-v3")
+    assert host.handle(check)["ok"]
+    assert host.handle({**check, "files": [{**item, "name": None}]})["ok"]
+    for change in (dict(fileCount=True), dict(fileCount=0), dict(fileCount=2), dict(format="other"),
+                   dict(files=[]), dict(files=[dict(size=item["size"], sha256=item["sha256"])])):
+        assert not host.handle({**check, **change})["ok"]
+    for field in ("format", "files", "site", "fileCount"):
+        assert not host.handle({k: v for k, v in check.items() if k != field})["ok"]
+    assert not host.handle({**request, "format": "unknown", "index": 1})["ok"]
+    assert not Host(host.guard).handle(check)["ok"]
+    # A previous extension only submits a count. Strict mode always denies files.
+    old = dict(op="check", text="", fileCount=1)
+    assert host.handle(old)["ok"]
+    host.guard.config["strict_protection"] = True
+    for message in (request, check, old):
+        assert not host.handle(message)["ok"]
+    host.guard.config["strict_protection"] = False
+    now += 600
+    assert not host.handle(check)["ok"]
+    assert host.handle(request)["ok"] and host.handle(check)["ok"]
+    host._managed = True
+    monkeypatch.setenv("PII_GUARD_MACHINE_CONFIG", str(tmp_path / "machine.json"))
+    host.refresh()
+    assert not host.handle(check)["ok"]
 
 
 def test_errors_do_not_echo_values(host):

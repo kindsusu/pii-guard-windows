@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tomllib
 import unicodedata
 
 
@@ -65,8 +66,17 @@ def validate(files: dict[str, bytes], terms=()):
         scan(data.decode("utf-8-sig"), terms)
     if hashlib.sha256(files[SETTINGS].replace(b"\r\n", b"\n")).hexdigest() != TEMPLATE:
         raise Refused("installer defaults changed")
-    if json.loads(files["extension/manifest.json"])["name"] != "PII Guard":
+    manifest = json.loads(files["extension/manifest.json"])
+    version = tomllib.loads(files["pyproject.toml"].decode("utf-8"))["project"]["version"]
+    if manifest["name"] != "PII Guard" or manifest["version"] != version:
         raise Refused("extension identity")
+    sites = {"https://chatgpt.com/*", "https://claude.ai/*", "https://gemini.google.com/*",
+             "http://127.0.0.1:8765/*"}
+    if (set(manifest["permissions"]) != {"nativeMessaging", "storage"}
+            or set(manifest["host_permissions"]) != sites
+            or any(set(script["matches"]) != sites for script in manifest["content_scripts"])
+            or any(k in manifest for k in ("optional_host_permissions", "optional_permissions", "externally_connectable"))):
+        raise Refused("unexpected extension access")
     for path, decl in (("extension/background.js", "const HOST"), ("src/pii_guard/native.py", "HOST_NAME")):
         if not re.search(rf'^{decl} = "{re.escape(HOST)}";?\r?$', files[path].decode("utf-8"), re.M):
             raise Refused("native host identity")
@@ -144,15 +154,24 @@ def check_bundle(folder: Path, files):
         *(Path(p).name for p in files if p.startswith("tools/installer/")),
     }:
         raise Refused("unexpected distribution contents")
-    if (folder / "설정.json").read_bytes().replace(b"\r\n", b"\n") != files[SETTINGS].replace(b"\r\n", b"\n"):
-        raise Refused("packaged settings changed")
+    copies = {"README.md": "README.md", "LICENSE.txt": "LICENSE", "설정.json": SETTINGS}
+    copies.update({f"kordoc/{name}": f"tools/kordoc/{name}" for name in
+                   ("package.json", "package-lock.json", "hwp_copy.cjs", "ocr_local.cjs")})
+    for dest, source in copies.items():
+        if (folder / dest).read_bytes().replace(b"\r\n", b"\n") != files[source].replace(b"\r\n", b"\n"):
+            raise Refused("packaged input changed")
     paths = {p.relative_to(folder).as_posix() for p in (folder / "extension").rglob("*") if p.is_file()}
     if paths != {name for name in files if name.startswith("extension/") and not name.startswith("extension/test/")}:
         raise Refused("unexpected browser files")
     for name in paths:
         data = (folder / name).read_bytes()
         if name == "extension/manifest.json":
-            if json.loads(data)["name"] != "PII Guard":
+            expected_manifest = json.loads(files[name])
+            test = "http://127.0.0.1:8765/*"
+            expected_manifest["host_permissions"].remove(test)
+            for script in expected_manifest["content_scripts"]:
+                script["matches"].remove(test)
+            if json.loads(data) != expected_manifest:
                 raise Refused("packaged extension identity")
         elif data.replace(b"\r\n", b"\n") != files[name].replace(b"\r\n", b"\n"):
             raise Refused("packaged extension changed")

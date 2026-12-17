@@ -42,6 +42,7 @@ org-report-ids/
 *.hwp
 *.hwpx
 *.docx
+*.pptx
 *.pdf
 *.map
 *.map.json

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import base64
 from collections import Counter
+import hashlib
 from importlib.metadata import version
 import json
 import os
@@ -39,6 +40,7 @@ EDGE_STORE_ID = "feckhiejbgkfnoeikdjeijeoeeganfbh"
 DEFAULT_EXTENSION_IDS = (DEFAULT_EXTENSION_ID, CHROME_STORE_ID, EDGE_STORE_ID)
 PIECE = 700_000  # 1MB 제한 안쪽
 MAX_FILE_BYTES = 5 * 1024 * 1024
+_FILE_SITES = frozenset({"chatgpt.com", "claude.ai", "gemini.google.com", "127.0.0.1"})
 _DATA_OPS = {"diagnose", "check", "inspect_reply", "mask_file", "mask_text", "restore_text"}
 _SAFE_NAME = re.compile(r"[^\w.\- \[\]()가-힣]")
 # 확장 프로그램이 스스로 막은 일의 사유 (코드 → 동작, 사유)
@@ -142,6 +144,8 @@ class Host:
         self._managed = managed
         self._desktop = desktop
         self._signature = None
+        # 파일 내용이나 원본 이름을 저장하지 않는다. 연결이 끊기면 승인도 만료된다.
+        self._converted: dict[tuple[str, int, str, str], float] = {}
         self._status = {"roster": "none", "count": 0}
 
     def refresh(self):
@@ -171,6 +175,7 @@ class Host:
             analyzer = build_analyzer(roster, model=config["model"], use_ner=config["use_ner"],
                                       confidential_terms=config.get("confidential_terms", ()))
             guard = Guard(analyzer, config)
+        self._converted.clear()
         self.guard, self._signature, self._status = guard, signature, status
 
     def handle(self, request: dict) -> dict:
@@ -209,6 +214,10 @@ class Host:
             if op == "check":
                 if type(count) is not int or count < 0 or not isinstance(request.get("text"), str):
                     raise Blocked("검사 요청 형식이 올바르지 않습니다.")
+                # 기존 스토어 확장은 fileCount만 전송한다. 새 확장의 확인 정보는 전부 검증한다.
+                if ("files" in request or "format" in request or (count and "site" in request)):
+                    if not self._valid_copies(request, count):
+                        raise Blocked("현재 설정으로 검사한 첨부 사본만 사용할 수 있습니다. 파일을 다시 선택하세요.")
             if strict and (op == "mask_file" or (op == "check" and count)):
                 raise Blocked("엄격 보호 중에는 웹에 파일을 첨부할 수 없습니다. 필요한 글만 가려서 사용하세요.")
             if op == "diagnose":
@@ -242,7 +251,23 @@ class Host:
                 note("복사·실명 보기", "실명 복원", counts={"토큰": result["restored"]})
                 return result
             if op == "mask_file":
-                out = self.mask_file(str(request.get("name") or "file"), str(request.get("data") or ""))
+                site = request.get("site")
+                if site is not None and site not in _FILE_SITES:
+                    raise Blocked("파일을 첨부할 사이트를 확인할 수 없습니다.")
+                if request.get("format") is not None:
+                    if site is None:
+                        raise Blocked("파일을 첨부할 사이트를 확인할 수 없습니다.")
+                    out = self._layout_copy(request)
+                else:
+                    out = self.mask_file(str(request.get("name") or "file"), str(request.get("data") or ""))
+                if site:
+                    data = base64.b64decode(out["data"], validate=True)
+                    if not 0 < len(data) <= MAX_FILE_BYTES:
+                        raise Blocked("가명 사본의 크기가 허용 범위를 벗어났습니다.")
+                    key = (site, len(data), hashlib.sha256(data).hexdigest(), out["name"])
+                    self._converted[key] = time.monotonic() + 600
+                    while len(self._converted) > 128:
+                        self._converted.pop(next(iter(self._converted)))
                 note("파일 올리기", "가명 사본", target=out["name"])
                 return out
             if op == "note":  # 확장 프로그램이 스스로 막은 일. 정해 둔 사유만 받는다(페이지 글은 받지 않음)
@@ -261,6 +286,54 @@ class Host:
                 return {"ok": False, "error": str(exc)}
             note("요청", "오류로 차단", reason=type(exc).__name__)
             return {"ok": False, "error": f"pii-guard 처리 중 오류가 나서 막았습니다({type(exc).__name__})."}
+
+    def _valid_copies(self, request, count):
+        items = request.get("files")
+        site = request.get("site")
+        if (request.get("format") != "safe-copy-v3" or site not in _FILE_SITES
+                or not isinstance(items, list) or not 1 <= count <= 16 or len(items) != count):
+            return False
+        now = time.monotonic()
+        for item in items:
+            if (not isinstance(item, dict) or type(item.get("size")) is not int or "name" not in item
+                    or not isinstance(item.get("sha256"), str)):
+                return False
+            # 일부 PUT에는 파일명이 없다. 그때도 같은 사이트·크기·해시여야 한다.
+            key = (site, item["size"], item["sha256"])
+            if not any(k[:3] == key and item["name"] in (k[3], None) and expiry > now
+                       for k, expiry in self._converted.items()):
+                return False
+        return True
+
+    def _layout_copy(self, request):
+        from pii_guard.hooks import Blocked
+        from pii_guard.office_copy import OFFICE_MIME, redact_office
+        from pii_guard.pdf_copy import redact_pdf
+
+        name = request.get("name")
+        index = request.get("index")
+        if not isinstance(name, str) or type(index) is not int or not 1 <= index <= 16:
+            raise Blocked("첨부 이름이나 순서를 확인할 수 없습니다.")
+        suffix = Path(name).suffix.lower()
+        pdf = suffix == ".pdf"
+        if (suffix not in OFFICE_MIME and not pdf
+                or request["format"] != ("safe-pdf-v3" if pdf else "safe-office-v3")):
+            raise Blocked("요청한 파일 형식과 확장자가 일치하지 않습니다.")
+        raw = base64.b64decode(request["data"], validate=True)
+        if not 0 < len(raw) <= MAX_FILE_BYTES:
+            raise Blocked("빈 파일은 제외하고 5MB 이하로 나눠 주세요.")
+        with tempfile.TemporaryDirectory(prefix="pii-guard-document-") as folder:
+            src = Path(folder) / ("source" + suffix)
+            src.write_bytes(raw)
+            result = (redact_pdf if pdf else redact_office)(self.guard, src, name)
+        out_name = f"문서-{index}.masked{suffix}"
+        if self.guard.find(out_name) or not 0 < len(result.data) <= MAX_FILE_BYTES:
+            raise Blocked("마스킹 사본의 이름이나 크기를 확인할 수 없습니다.")
+        return {"ok": True, "strict": False, "format": request["format"], "name": out_name,
+                "preview": result.text[:8000], "truncated": len(result.text) > 8000,
+                "counts": result.counts, "ocr": result.ocr, "data": base64.b64encode(result.data).decode("ascii"),
+                "mime": "application/pdf" if pdf else OFFICE_MIME[suffix],
+                **({"pages": result.pages} if pdf else {})}
 
     def mask_file(self, name: str, data: str) -> dict:
         """브라우저가 넘긴 파일을 가명 사본으로 바꿔 돌려준다. 원본은 처리 후 지운다."""

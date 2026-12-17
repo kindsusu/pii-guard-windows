@@ -4,13 +4,23 @@ const PROTOCOL = 195;
 const PIECE_SIZE = 700_000; // native.py의 PIECE와 동일하다.
 const MAX_PENDING = 16;
 const MIB = 1024 * 1024;
+const ATTACHMENT_ORIGINS = new Set([
+  "https://chatgpt.com", "https://claude.ai", "https://gemini.google.com", "http://127.0.0.1:8765",
+]);
+const OFFICE_MIME = {
+  xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  hwpx: "application/hwp+zip",
+  hwp: "application/x-hwp",
+};
 const LIMITS = {
   ping:          { timeout: 10_000, size: MIB },
   diagnose:      { timeout: 25_000, size: MIB },
   check:         { timeout: 25_000, size: MIB },
   mask_text:     { timeout: 25_000, size: 17 * MIB },
   // 원본 5MiB에 대해 파일 데이터와 응답 JSON 모두 base64로 인코딩된다.
-  mask_file:     { timeout: 120_000, size: 10 * MIB },
+  mask_file:     { timeout: 410_000, size: 10 * MIB },
   note:          { timeout: 25_000, size: MIB },
   restore_text:  { timeout: 25_000, size: 2 * MIB },
   inspect_reply: { timeout: 25_000, size: MIB },
@@ -30,12 +40,15 @@ const versionError = {
 
 let port = null;
 let idleTimer;
+let attachmentWindowUntil = 0;
 const IDLE_MS = 20_000;
+const ATTACHMENT_WINDOW_MS = 10 * 60_000;
 function disconnectIdle() {
   clearTimeout(idleTimer);
   if (!port || pending.size) return;
   const old = port;
   port = null;
+  attachmentWindowUntil = 0;
   old.disconnect();
 }
 let nextId = 1;
@@ -46,8 +59,12 @@ function finish(id, response) {
   if (!job) return;
   pending.delete(id);
   clearTimeout(job.timer);
+  if (response.ok && job.op === "mask_file") attachmentWindowUntil = Date.now() + ATTACHMENT_WINDOW_MS;
   job.resolve(response);
-  if (!pending.size && port) idleTimer = setTimeout(disconnectIdle, IDLE_MS);
+  if (!pending.size && port) {
+    // PC가 사본의 해시를 이 연결에 잠시 보관하므로 검토 시간 동안 유지한다.
+    idleTimer = setTimeout(disconnectIdle, Math.max(IDLE_MS, attachmentWindowUntil - Date.now()));
+  }
 }
 
 function isObject(value) {
@@ -64,6 +81,19 @@ function validCounts(counts, total) {
   return values.every(isCount) && (total === undefined || values.reduce((sum, count) => sum + count, 0) === total);
 }
 
+function validFileFormat(response) {
+  if (!Object.hasOwn(response, "format")) return true;
+  if (response.strict !== false || typeof response.ocr !== "boolean" || typeof response.name !== "string") return false;
+  const match = /^문서-(?:[1-9]|1[0-6])\.masked\.(pdf|xlsx|docx|pptx|hwpx|hwp)$/.exec(response.name);
+  if (!match) return false;
+  const ext = match[1];
+  if (ext === "pdf") {
+    return response.format === "safe-pdf-v3" && response.mime === "application/pdf" &&
+      Number.isInteger(response.pages) && response.pages >= 1 && response.pages <= 100;
+  }
+  return response.format === "safe-office-v3" && response.mime === OFFICE_MIME[ext];
+}
+
 function validSuccess(op, response) {
   switch (op) {
     case "ping":
@@ -77,10 +107,12 @@ function validSuccess(op, response) {
     case "mask_text":
       return typeof response.text === "string" && typeof response.strict === "boolean" &&
         isCount(response.total) && validCounts(response.counts, response.total);
-    case "mask_file":
+    case "mask_file": {
+      if (!validFileFormat(response)) return false;
       return typeof response.name === "string" && typeof response.preview === "string" &&
         typeof response.truncated === "boolean" && typeof response.data === "string" &&
         typeof response.mime === "string" && validCounts(response.counts);
+    }
     case "inspect_reply":
       return isCount(response.total) && validCounts(response.counts, response.total) && typeof response.unsafe === "boolean" &&
         isCount(response.tokens) && isCount(response.unknown) && response.unknown <= response.tokens &&
@@ -140,6 +172,7 @@ function connect() {
     void chrome.runtime.lastError;
     if (port !== opened) return;
     port = null;
+    attachmentWindowUntil = 0;
     clearTimeout(idleTimer);
     for (const id of pending.keys()) finish(id, connectionError);
   });
@@ -175,9 +208,24 @@ function call(request) {
   });
 }
 
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.type !== "pii-guard" || !isObject(message.payload)) return false;
-  call(message.payload).then(sendResponse);
+  const payload = { ...message.payload };
+  delete payload.site;
+  if (payload.op === "mask_file" || payload.op === "check" && payload.fileCount) {
+    try {
+      const url = new URL(sender.url || sender.tab?.url);
+      if (!ATTACHMENT_ORIGINS.has(url.origin) || (sender.frameId !== undefined && sender.frameId !== 0)) {
+        sendResponse(responseError);
+        return false;
+      }
+      payload.site = url.hostname;
+    } catch {
+      sendResponse(responseError);
+      return false;
+    }
+  }
+  call(payload).then(sendResponse);
   return true;
 });
 
@@ -201,15 +249,18 @@ async function refreshUnpacked() {
   updating = true;
   try {
     const current = chrome.runtime.getManifest();
+    const active = async () => (await chrome.tabs.query({ url: current.host_permissions })).length > 0;
+    if (attachmentWindowUntil && !await active() && !pending.size) disconnectIdle();
     const url = chrome.runtime.getURL("manifest.json");
     const file = await fetch(url, { cache: "no-store" });
     if (!file.ok) return;
     const next = await file.json();
     if (next.name !== current.name || next.key !== current.key || !newer(next.version, current.version)) return;
-    const active = async () => (await chrome.tabs.query({ url: current.host_permissions })).length > 0;
     if (await active() || pending.size) return;
     const marker = current.version + ":" + next.version;
     if ((await chrome.storage.local.get("reloadAttempt")).reloadAttempt === marker) return;
+    // 보호 탭이 모두 닫혔으므로 사본 승인도 보관할 필요가 없다.
+    disconnectIdle();
     // 설치 중이거나 다른 폴더의 호스트라면 연결 성공 전까지 기다린다.
     const result = await call({ op: "ping" });
     if (!result.ok || result.version !== next.version || await active() || pending.size) return;

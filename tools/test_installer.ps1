@@ -28,10 +28,10 @@ function Confirm-InstalledVersion([string]$Expected) {
     & $python tools\verify_published_update.py --check-installed $Expected
     if ($LASTEXITCODE) { throw "Unexpected installed version" }
 }
-$old = Join-Path $env:RUNNER_TEMP 'PII-Guard-Setup-1.9.5.exe'
+$old = Join-Path $env:RUNNER_TEMP 'PII-Guard-Setup-1.9.7.exe'
 if ($env:CHECK_PREVIOUS_RELEASE -eq 'true') {
-    Invoke-WebRequest -Uri 'https://github.com/kindsusu/pii-guard-windows/releases/download/v1.9.5/PII-Guard-Setup-1.9.5.exe' -OutFile $old
-    if ((Get-FileHash $old).Hash -ne 'e8c922387498f41af0d12b426d6ef77225812be3a95f69d8fb0a6ea90c3fae68') {
+    Invoke-WebRequest -Uri 'https://github.com/kindsusu/pii-guard-windows/releases/download/v1.9.7/PII-Guard-Setup-1.9.7.exe' -OutFile $old
+    if ((Get-FileHash $old).Hash -ne 'a3d6f3346cf049bab637e3a2930f00686a840ba4ebf12a63873b4f0cd268f889') {
         throw "Previous installer digest mismatch"
     }
 }
@@ -69,7 +69,7 @@ if ((Test-Path $exe) -or (Test-Path $managed) -or (Get-FileHash $map).Hash -ne $
 if ($env:CHECK_PREVIOUS_RELEASE -eq 'true') {
     $env:PII_GUARD_HOME = Join-Path $env:RUNNER_TEMP 'previous-installer-profile'
     Invoke-Installer $old
-    Confirm-InstalledVersion '1.9.5'
+    Confirm-InstalledVersion '1.9.7'
     $settings = Join-Path $folder '설정.json'
     $settingsHash = (Get-FileHash $settings).Hash
     & $exe config --strict-protection on
@@ -99,7 +99,7 @@ if ($env:CHECK_PREVIOUS_RELEASE -eq 'true') {
     & $exe log --verify
     if ($LASTEXITCODE) { throw "Audit verification after upgrade failed" }
     Invoke-Installer (Join-Path $folder 'unins000.exe')
-    Write-Host "Verified upgrade from published 1.9.5 installer to $version including original token restoration."
+    Write-Host "Verified upgrade from published 1.9.7 installer to $version including original token restoration."
 }
 Write-Host "Installer verification complete. Install, reinstall, restore, uninstall, retained map."
 (Get-FileHash $file -Algorithm SHA256).Hash

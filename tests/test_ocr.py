@@ -1,12 +1,16 @@
 """로컬 OCR의 문자 처리와 실패 경로. 모든 시험 문서는 합성 데이터다."""
 
+import io
+import json
 import os
 import re
+import struct
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
+from PIL import Image
 
 from pii_guard import ocr
 
@@ -114,6 +118,16 @@ def test_windows_ocr_reads_every_page_or_frame(tmp_path, suffix):
     assert "01076543210" in re.sub(r"\D", "", pages[1])
 
 
+@pytestmark_winocr
+def test_bundled_korean_ocr_locates_a_phone_in_a_windows_image():
+    if not ocr._local_command():
+        pytest.skip("로컬 OCR 작업자와 한국어 모델이 설치되지 않음")
+    with _image_with_phone("010-2345-6789") as image:
+        [line] = ocr.recognize_words(image, timeout=45)
+        assert "01023456789" in re.sub(r"\D", "", " ".join(text for text, _ in line))
+        assert all(65 <= x0 < x1 and 105 <= y0 < y1 <= 275 for _, (x0, y0, x1, y1) in line)
+
+
 @pytest.mark.parametrize("native_status", [20, 21])
 def test_korean_uses_installed_local_fallback(source, monkeypatch, native_status):
     monkeypatch.delenv("PII_GUARD_OCR_ENGINE", raising=False)
@@ -166,3 +180,75 @@ def test_local_pipeline_closes_renderer_when_worker_refuses_input():
     node = [sys.executable, "-c", "import sys; sys.exit(23)"]
     result = ocr._recognize_local(renderer, node, os.environ.copy(), 10)
     assert result.returncode == 23 and not result.stdout
+
+
+def test_recognize_words_preserves_lines_and_pixel_coordinates(monkeypatch):
+    image = Image.new("RGB", (300, 120))
+    image.info["exif"] = b"synthetic-metadata"
+    command = ["bundled-node", "ocr_local.cjs"]
+    expected = [[["합성", [3, 8, 30, 20]], ["시험", [40, 8, 54, 20]]], [["문서", [3, 24, 28, 37]]]]
+    monkeypatch.setattr(ocr, "_local_command", lambda: command)
+    monkeypatch.setenv("NODE_OPTIONS", "synthetic-node-options")
+
+    def run(args, **options):
+        assert args == [*command, "--words"]
+        assert options["timeout"] == 30
+        assert options["stderr"] == subprocess.DEVNULL
+        assert "NODE_OPTIONS" not in options["env"]
+        stream = options["input"]
+        assert struct.unpack("<I", stream[:4])[0] == len(stream) - 8
+        assert stream[-4:] == bytes(4)
+        with Image.open(io.BytesIO(stream[4:-4])) as raster:
+            assert raster.size == image.size and "exif" not in raster.info
+        return subprocess.CompletedProcess(args, 0, json.dumps(expected).encode("utf-8"))
+
+    monkeypatch.setattr(subprocess, "run", run)
+    assert ocr.recognize_words(image, timeout=30) == [
+        [("합성", (3, 8, 30, 20)), ("시험", (40, 8, 54, 20))],
+        [("문서", (3, 24, 28, 37))],
+    ]
+    assert image.info["exif"] == b"synthetic-metadata"
+
+
+@pytest.mark.parametrize("value", [
+    b"", b"raw-fixture", b"{}", b"[[]]", b'[[["word", [0,0,301,1]]]]',
+    b'[[["word", [false,0,1,1]]]]', b'[[["word", [0,0,0,1]]]]',
+    b'[[["word\\n", [0,0,1,1]]]]', b'[[["word", [0,0,1.5,1]]]]',
+    b"x" * (ocr._MAX_WORD_OUTPUT + 1),
+])
+def test_recognize_words_rejects_malformed_coordinates(monkeypatch, value):
+    monkeypatch.setattr(ocr, "_local_command", lambda: ["worker"])
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess([], 0, value))
+    with pytest.raises(ocr.OcrError, match="좌표") as error:
+        ocr.recognize_words(Image.new("RGB", (300, 120)))
+    assert "raw-fixture" not in str(error.value)
+
+
+def test_recognize_words_allows_blank_page_but_not_worker_failure(monkeypatch):
+    image = Image.new("RGB", (300, 120))
+    monkeypatch.setattr(ocr, "_local_command", lambda: ["worker"])
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess([], 0, b"[]"))
+    assert ocr.recognize_words(image) == []
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess([], 22, b"[]"))
+    with pytest.raises(ocr.OcrError, match="좌표"):
+        ocr.recognize_words(image)
+
+
+def test_recognize_words_timeout_limits_and_missing_model(monkeypatch):
+    image = Image.new("RGB", (300, 120))
+    monkeypatch.setattr(ocr, "_local_command", lambda: None)
+    with pytest.raises(ocr.OcrError, match="오프라인 OCR"):
+        ocr.recognize_words(image)
+    with pytest.raises(ocr.OcrError, match="시간 제한"):
+        ocr.recognize_words(image, timeout=float("inf"))
+    with pytest.raises(ocr.OcrError, match="이미지의 크기"):
+        ocr.recognize_words(Image.new("RGB", (ocr._MAX_RASTER_DIMENSION + 1, 1)))
+    monkeypatch.setattr(ocr, "_local_command", lambda: ["worker"])
+
+    def interrupted(*args, **options):
+        raise subprocess.TimeoutExpired("worker", options["timeout"], output=b"raw-fixture")
+
+    monkeypatch.setattr(subprocess, "run", interrupted)
+    with pytest.raises(ocr.OcrError, match="시간 제한") as error:
+        ocr.recognize_words(image, timeout=1)
+    assert error.value.__suppress_context__ and "raw-fixture" not in str(error.value)

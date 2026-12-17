@@ -47,6 +47,9 @@ def build_exe() -> None:
         "--collect-submodules", "pii_guard",
         "--collect-all", "presidio_analyzer",
         "--collect-all", "spacy",
+        "--collect-all", "pypdfium2",
+        "--collect-all", "pypdfium2_raw",
+        "--collect-data", "reportlab",
         "--copy-metadata", "pii-guard",
         # 쓰지 않는 큰 묶음은 뺀다
         "--hidden-import", "pystray._win32",
@@ -62,7 +65,7 @@ def build_kordoc() -> None:
     print("2. kordoc과 node.exe 넣기")
     target = OUT / "kordoc"
     target.mkdir(parents=True, exist_ok=True)
-    for name in ("package.json", "package-lock.json", "ocr_local.cjs"):
+    for name in ("package.json", "package-lock.json", "ocr_local.cjs", "hwp_copy.cjs"):
         shutil.copy2(ROOT / "tools" / "kordoc" / name, target / name)
     npm = shutil.which("npm")
     node = shutil.which("node")

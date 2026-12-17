@@ -40,7 +40,8 @@ def build() -> Path:
     out = OUT / f"pii-guard-extension-{manifest['version']}.zip"
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
-        for rel in ("background.js", "content.js", "page.js", *manifest["icons"].values()):
+        for rel in ("background.js", "content.js", "page.js", "session.js", "session-isolated.js",
+                    *manifest["icons"].values()):
             z.write(SRC / rel, rel)
     return out
 

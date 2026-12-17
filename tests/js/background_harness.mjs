@@ -67,7 +67,7 @@ function fixture(options = {}) {
   }
 
   vm.runInNewContext(source, {
-    atob,
+    atob, URL, Date: {now: () => now},
     fetch: async url => {
       assert.equal(url, "local/manifest.json");
       return { ok: true, json: async () => ({ ...manifest, version: options.version || "1.9.7" }) };
@@ -98,11 +98,11 @@ function fixture(options = {}) {
     clearTimeout(id) { timers.delete(id); },
   });
 
-  function request(op, fields = {}) {
+  function request(op, fields = {}, sender = { url: "https://chatgpt.com/c/synthetic", frameId: 0 }, staysOpen = true) {
     let resolve;
     const response = new Promise(done => { resolve = done; });
-    const result = handleMessage({ type: "pii-guard", payload: { op, ...fields } }, {}, resolve);
-    assert.equal(result, true);
+    const result = handleMessage({ type: "pii-guard", payload: { op, ...fields } }, sender, resolve);
+    assert.equal(result, staysOpen);
     return response;
   }
 
@@ -123,7 +123,7 @@ function fixture(options = {}) {
     set active(value) { active = value; },
     get port() { return ports.at(-1); },
     get lastRequest() { return ports.at(-1).requests.at(-1); },
-    get timerCount() { return [...timers.values()].filter(t => t.delay !== 20000).length; },
+    get timerCount() { return [...timers.values()].filter(t => t.fn.name !== "disconnectIdle").length; },
     set failConnect(value) { failConnect = value; },
   };
 }
@@ -154,6 +154,7 @@ async function fullSizeKoreanAttachment() {
   const preview = "가명문서 😀".repeat(1000); // 8,000 Unicode 코드 포인트와 Python의 ASCII escape
   const response = f.request("mask_file", { data, name, id: 999 });
   assert.notEqual(f.lastRequest.id, 999);
+  assert.equal(f.lastRequest.site, "chatgpt.com");
   const fragments = frames(f.lastRequest.id, success({
     name, data, preview, mime: "text/plain", truncated: false, counts: {},
   }));
@@ -165,6 +166,74 @@ async function fullSizeKoreanAttachment() {
   assert.equal(resolved.preview, preview);
   assert.equal(resolved.data, data);
   assert.equal(f.timerCount, 0);
+}
+
+async function attachmentSenderAndNativeFormat() {
+  const f = fixture();
+  for (const sender of [
+    {url: "https://example.invalid/"}, {url: "https://chatgpt.com/", frameId: 2},
+    {url: "http://chatgpt.com/"}, {},
+  ]) {
+    const refused = await f.request("mask_file", {site: "chatgpt.com"}, sender, false);
+    assert.equal(refused.ok, false);
+    assert.equal(f.port, undefined);
+  }
+  const office = {
+    format: "safe-office-v3", name: "문서-1.masked.docx", preview: "가명 사본", data: "UEsDBA==",
+    mime: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    truncated: false, strict: false, ocr: false, counts: {},
+  };
+  for (const changes of [{}, {mime: "application/pdf"}, {name: "original.docx"}, {strict: true}]) {
+    const response = f.request("mask_file", {name: "source.docx", site: "example.invalid"});
+    assert.equal(f.lastRequest.site, "chatgpt.com");
+    for (const frame of frames(f.lastRequest.id, success({...office, ...changes}))) f.port.emit(frame);
+    assert.equal((await response).ok, !Object.keys(changes).length);
+  }
+}
+
+async function nativeAttachmentPortLivesThroughReview() {
+  const f = fixture();
+  const response = f.request("mask_file", {name: "source.txt"});
+  const port = f.port;
+  port.emitResponse(f.lastRequest.id, success({
+    name: "가명.txt", preview: "샘플", data: "QQ==", mime: "text/plain", truncated: false, counts: {},
+  }));
+  assert.equal((await response).ok, true);
+  f.advance(5 * 60_000);
+  assert.ok(!port.closed);
+  const checked = f.request("check", {fileCount: 1, format: "safe-copy-v3", files: []});
+  assert.equal(f.port, port);
+  port.emitResponse(f.lastRequest.id, success({total: 0, counts: {}, strict: false}));
+  assert.equal((await checked).ok, true);
+  f.advance(5 * 60_000);
+  assert.equal(port.closed, true);
+
+  const failed = f.request("mask_file", {name: "source.txt"});
+  const secondPort = f.port;
+  secondPort.emitResponse(f.lastRequest.id, {protocol: 195, ok: false, error: "지원하지 않는 파일"});
+  assert.equal((await failed).ok, false);
+  f.advance(20_000);
+  assert.equal(secondPort.closed, true);
+
+  const updating = fixture({active: true, version: "2.0.0"});
+  const copied = updating.request("mask_file", {name: "source.txt"});
+  const previous = updating.port;
+  previous.emitResponse(updating.lastRequest.id, success({
+    name: "가명.txt", preview: "샘플", data: "QQ==", mime: "text/plain", truncated: false, counts: {},
+  }));
+  assert.equal((await copied).ok, true);
+  await updating.refresh();
+  assert.ok(!previous.closed);
+  updating.active = false;
+  const refresh = updating.refresh();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(previous.closed);
+  assert.equal(updating.lastRequest.op, "ping");
+  updating.port.emitResponse(updating.lastRequest.id, success({
+    version: "2.0.0", roster: "none", count: 0, strict: false,
+  }));
+  await refresh;
+  assert.equal(updating.reloads, 1);
 }
 
 async function duplicateOrMissingSequences() {
@@ -326,7 +395,7 @@ async function idleAndRefresh() {
   assert.equal(fixture({id: "cbgnbnkcajfegcacinppmajoebdfploc"}).refresh, undefined);
 }
 
-const tests = [idleAndRefresh, nativeResponses, fullSizeKoreanAttachment, duplicateOrMissingSequences, invalidFramesAndPayloads,
+const tests = [idleAndRefresh, nativeResponses, fullSizeKoreanAttachment, attachmentSenderAndNativeFormat, nativeAttachmentPortLivesThroughReview, duplicateOrMissingSequences, invalidFramesAndPayloads,
   versionErrorAndSafeFailure, currentRequestsOnly, timeoutDiscardsLateResponse, disconnectAndQueueLimit];
 for (const test of tests) await test();
 console.log(`${tests.length} native messaging scenarios passed`);

@@ -2,8 +2,10 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
+import path from "node:path";
 
-const source = fs.readFileSync(process.argv[2], "utf8");
+const source = fs.readFileSync(path.join(path.dirname(process.argv[2]), "session-isolated.js"), "utf8") + "\n" +
+  fs.readFileSync(process.argv[2], "utf8");
 const TOKEN = "[이름_ABCDEFGHIJKL_0001]";
 const ORIGINAL = "가짜고객";
 const DRAFT = `${ORIGINAL} 계약`;
@@ -42,6 +44,7 @@ class Element extends EventTarget {
   children = [];
   content = "";
   open = false;
+  hidden = false;
   constructor(tagName) { super(); this.tagName = tagName.toUpperCase(); }
   set textContent(content) { this.content = content; this.children = []; }
   get textContent() { return this.content + this.children.map((c) => c.textContent).join(""); }
@@ -112,6 +115,8 @@ function openPage(withInspector = true) {
   if (withInspector) document.addEventListener("pii-guard:probe", () =>
     document.dispatchEvent(new BrowserEvent("pii-guard:ready")));
   let selected = "";
+  let member = true;
+  let loginDialog = false;
   let timerId = 0;
   let now = 0;
   const dialogRoot = { querySelector: find };
@@ -158,13 +163,18 @@ function openPage(withInspector = true) {
     body: new Element("body"),
     createElement,
     querySelector: () => editor,
-    querySelectorAll: () => [send],
+    querySelectorAll(selector) {
+      if (selector.includes('input[type="password"]')) return loginDialog ? [editor] : [];
+      if (selector.includes("profile-button")) return member ? [send] : [];
+      return [send];
+    },
   });
   Object.assign(window, { getSelection: () => selected });
   const context = vm.createContext({
     document, window, crypto: globalThis.crypto, Event: BrowserEvent, MouseEvent: BrowserEvent, KeyboardEvent: BrowserEvent,
     ClipboardEvent: BrowserEvent, DragEvent: BrowserEvent, CustomEvent: BrowserEvent,
     HTMLInputElement: Input, HTMLTextAreaElement: TextArea, File, FileReader: Reader, DataTransfer, atob,
+    URL,
     navigator: { clipboard: { writeText: async (value) => copied.push(value) } },
     performance: { now: () => now },
     location,
@@ -198,7 +208,8 @@ function openPage(withInspector = true) {
     navigation.dispatchEvent(new BrowserEvent("currententrychange"));
   }
   return { editor, input, send, document, window, find, press, fire, fireTimer, sent, chosen, requested, copied, navigate,
-    handlers, select: (text) => { selected = text; }, advance: (ms) => { now += ms; } };
+    handlers, setSession(active, dialog = false) { member = active; loginDialog = dialog; },
+    select: (text) => { selected = text; }, advance: (ms) => { now += ms; } };
 }
 
 async function reviewSend() {
@@ -315,6 +326,8 @@ async function reviewFile() {
   }
   assert.equal((await check({})).ok, true);
   assert.equal(app.requested.at(-1).fileCount, 1);
+  assert.equal(app.requested.at(-1).format, "safe-copy-v3");
+  assert.equal(app.requested.at(-1).files[0].sha256, sha256);
   assert.equal((await check({sha256: "0".repeat(64)})).ok, false);
   assert.equal((await check({name: "다름.masked.md"})).ok, false);
   assert.equal((await check({size: file.size + 1})).ok, false);
@@ -580,7 +593,74 @@ async function requestWarnings() {
   assert.ok(!notes.textContent.includes(ORIGINAL));
 }
 
+async function editableAttachmentReviewAndLogout() {
+  const app = openPage();
+  const mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+  const response = {
+    ok: true, format: "safe-office-v3", name: "문서-1.masked.docx", preview: "가명 사본", data: "UEsDBA==",
+    mime, truncated: false, strict: false, ocr: true, counts: {},
+  };
+  app.handlers.mask_file = payload => {
+    assert.equal(payload.format, "safe-office-v3");
+    assert.equal(payload.index, 1);
+    return response;
+  };
+  app.input.files = [new File(["원본"], "source.DOCX")];
+  app.fire(app.input, "input");
+  for (let i = 0; i < 20 && !app.find("dialog").open; ++i) await tick();
+  assert.equal(app.find("dialog").open, true);
+  assert.match(app.find("#review-info").textContent, /그림/);
+  assert.deepEqual(app.chosen, []);
+  app.press(".approve");
+  await tick();
+  assert.equal(app.chosen[0][0].type, mime);
+  const fingerprint = app.requested.at(-1).files[0];
+  const results = [];
+  app.document.addEventListener("pii-guard:result", e => results.push(JSON.parse(e.detail)));
+  app.setSession(false);
+  app.window.dispatchEvent(new BrowserEvent("focus"));
+  await tick();
+  assert.equal(app.document.body.children[0].hidden, true);
+  const sent = app.requested.length;
+  app.document.dispatchEvent(new BrowserEvent("pii-guard:check", {
+    detail: JSON.stringify({id: 1, text: "", files: [fingerprint]}),
+  }));
+  assert.equal(app.requested.length, sent);
+  assert.equal(results.at(-1).ok, false);
+  app.setSession(true);
+  app.window.dispatchEvent(new BrowserEvent("focus"));
+  app.document.dispatchEvent(new BrowserEvent("pii-guard:check", {
+    detail: JSON.stringify({id: 2, text: "", files: [fingerprint]}),
+  }));
+  await tick();
+  assert.equal(results.at(-1).ok, false);
+  assert.equal(app.document.body.children[0].hidden, false);
+}
+
+async function wrongDocumentResponseDoesNotAttach() {
+  const valid = {
+    ok: true, format: "safe-pdf-v3", name: "문서-1.masked.pdf", mime: "application/pdf",
+    preview: "가명 사본", data: "JVBERi0=", truncated: false, strict: false, ocr: false, counts: {}, pages: 1,
+  };
+  for (const change of [{}, {data: "UEsDBA=="}, {mime: "text/markdown"}, {pages: 0},
+                        {format: undefined}, {name: "원본.pdf"}]) {
+    const app = openPage();
+    app.handlers.mask_file = () => ({...valid, ...change});
+    app.input.files = [new File(["원본"], "source.pdf")];
+    app.fire(app.input, "input");
+    for (let i = 0; i < 20 && !app.find("dialog").open; ++i) await tick();
+    assert.deepEqual(app.chosen, []);
+    assert.equal(app.find("dialog").open, !Object.keys(change).length);
+    if (app.find("dialog").open) {
+      app.press(".approve");
+      await tick();
+      assert.equal(app.chosen[0][0].type, "application/pdf");
+    }
+  }
+}
+
 const cases = [
+  editableAttachmentReviewAndLogout, wrongDocumentResponseDoesNotAttach,
   requestWarnings, replyRisks, failedChecks, strictReview, diagnose, reviewSend, editedDraft, editedInReview, reviewPastedText, reviewFile, oldHostFile, explicitRestore, healthChanges,
 ];
 for (const fn of cases) await fn();

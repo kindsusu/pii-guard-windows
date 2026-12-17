@@ -1,11 +1,20 @@
 // 입력과 첨부를 PC의 pii-guard로 검사한다. 가명 처리 결과는 전송 전에 사용자가 확인한다.
 // 실명 복원은 별도 버튼으로만 실행하며 복원한 값은 페이지에 쓰지 않는다.
 (() => {
+  const aiSession = globalThis.piiGuardAiSession;
+  const OFFICE_MIME = Object.freeze({
+    xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    hwpx: "application/hwp+zip",
+    hwp: "application/x-hwp",
+  });
+  const SAFE_COPY = "safe-copy-v3";
   const PREFIX = "(?:이름|사번|주민번호|외국인번호|전화|이메일|계좌|카드|차량번호|차대번호|면허번호|여권번호|사업자번호|주소|법인명|생년월일|건강보험번호|IP주소|기기번호|학번|민감정보|기밀|정보)";
   const TOKEN = new RegExp(String.raw`(?:\[\s*${PREFIX}\s*_\s*[A-Z]{12}\s*_\s*\d{4,}\s*\]|(?<![\[\p{L}\p{N}_])${PREFIX}\s*_\s*[A-Z]{12}\s*_\s*\d{4,}(?![\d\]]))`, "u");
   const LEGACY_TOKEN = new RegExp(String.raw`(?:\[\s*${PREFIX}\s*_\s*\d{4,}\s*\]|(?<![\[\p{L}\p{N}_])${PREFIX}_\d{4,}(?![\d\]]))`, "u");
   const PREVIEW_LIMIT = 4000;
-  const UNSCANNABLE = /\.(xls|xlsm|doc|ppt|png|jpe?g|gif|bmp|webp|tiff?|heic|zip|7z|egg|alz)$/i;
+  const UNSCANNABLE = /\.(xls|xlsm|xlsb|doc|docm|ppt|pptm|png|jpe?g|gif|bmp|webp|tiff?|heic|zip|7z|egg|alz)$/i;
   const MAX_BYTES = 5 * 1024 * 1024;
   const SEND_BUTTON = /send|보내기|전송|제출/i;
   const COMPOSER_SEND_ID = /^(?:send-button|composer-submit-button|composer-submit)$/i;
@@ -97,6 +106,7 @@
       </dialog>`;
     (document.body || document.documentElement).appendChild(hostEl);
     ui = {
+      hostEl,
       notes: root.querySelector(".notes"),
       requestStatus: root.querySelector(".request-status"),
       reply: root.querySelector(".reply"),
@@ -122,9 +132,10 @@
     });
     const diagnose = root.querySelector(".diagnose");
     const result = root.querySelector(".diagnosis");
+    ui.diagnosis = result;
     let hideResult;
     diagnose.addEventListener("click", async (e) => {
-      if (!e.isTrusted || diagnose.disabled) return;
+      if (!e.isTrusted || diagnose.disabled || !aiSessionActive()) return;
       diagnose.disabled = true;
       clearTimeout(hideResult);
       result.hidden = false;
@@ -137,14 +148,16 @@
       document.dispatchEvent(new CustomEvent("pii-guard:probe"));
       document.removeEventListener("pii-guard:ready", onReady);
       const url = location.href;
+      const generation = sessionGeneration;
       const res = await call({ op: "diagnose" });
+      diagnose.disabled = false;
+      if (!aiSessionActive() || generation !== sessionGeneration) return;
       const problem = url !== location.href ? "화면이 바뀌었습니다. 다시 점검하세요." :
         !composer() ? "채팅 입력창을 찾지 못했습니다. 대화 화면에서 다시 점검하세요." :
         !ready ? "요청 검사기가 응답하지 않습니다. 페이지를 새로 고치세요." :
         !res.ok || !res.detected ? "PC 프로그램 연결과 버전, 명부 설정을 확인하세요." : "";
       result.textContent = problem || "점검 통과 · 입력창, 요청 검사기 응답, PC의 예시 전화번호 탐지";
       result.className = "diagnosis note " + (problem ? "warn" : "ok");
-      diagnose.disabled = false;
       hideResult = setTimeout(() => { result.hidden = true; }, 15000);
     });
     for (const [selector, show] of [[".copy", false], [".view", true]]) {
@@ -176,6 +189,25 @@
         const label = document.createElement("p");
         label.textContent = entry.label;
         u.previews.appendChild(label);
+      }
+      if (entry.extension) {
+        const download = document.createElement("button");
+        download.type = "button";
+        download.textContent = "마스킹된 " + entry.extension.toUpperCase() + " 저장";
+        download.addEventListener("click", (event) => {
+          if (!event.isTrusted || !closeReview || !pending || !aiSessionActive()) return;
+          pending.reviewingFileLocally = true;
+          const url = URL.createObjectURL(entry.file);
+          const link = document.createElement("a");
+          link.href = url;
+          link.download = entry.file.name;
+          try {
+            link.click();
+          } finally {
+            setTimeout(() => URL.revokeObjectURL(url), 60_000);
+          }
+        });
+        u.previews.appendChild(download);
       }
       const preview = document.createElement("div");
       preview.className = entry.real ? "preview real" : "preview";
@@ -210,6 +242,7 @@
   }
 
   function notify(message, kind = "") {
+    if (!aiSessionActive()) return;
     const box = document.createElement("div");
     box.className = `note ${kind}`;
     box.textContent = message;
@@ -292,6 +325,7 @@
 
   // ── 검토 중의 편집·화면 이동 확인 ──
   async function runAction(target, work, editor = null) {
+    if (!aiSessionActive()) return;
     if (pending) {
       notify("진행 중인 가명 처리를 먼저 완료하십시오.", "warn");
       return;
@@ -309,7 +343,7 @@
   }
 
   function stillCurrent(action) {
-    return !action.cancelled && action.url === location.href && action.target.isConnected &&
+    return aiSessionActive() && !action.cancelled && action.url === location.href && action.target.isConnected &&
       (!action.editor || (action.editor.isConnected && textOf(action.editor) === action.text));
   }
 
@@ -326,7 +360,7 @@
   }
 
   window.addEventListener("input", (e) => {
-    if (replaying) return;
+    if (replaying || !aiSessionActive()) return;
     if (handleFileInput(e)) return;
     if (pending && pending.editor && (pending.editor === e.target || pending.editor.contains(e.target))) {
       cancelPending();
@@ -393,7 +427,7 @@
   }
 
   window.addEventListener("keydown", (e) => {
-    if (replaying || e.key !== "Enter" || e.shiftKey || e.isComposing || e.keyCode === 229) return;
+    if (replaying || !aiSessionActive() || e.key !== "Enter" || e.shiftKey || e.isComposing || e.keyCode === 229) return;
     const ed = editableOf(e.target);
     if (!ed || composer() !== ed) return;
     e.preventDefault();
@@ -411,7 +445,7 @@
   }, true);
 
   window.addEventListener("click", (e) => {
-    if (replaying) return;
+    if (replaying || !aiSessionActive()) return;
     const button = e.target.closest && e.target.closest("button");
     if (!isSendButton(button)) return;
     const ed = composer();
@@ -452,7 +486,7 @@
   }
 
   window.addEventListener("paste", (e) => {
-    if (replaying) return;
+    if (replaying || !aiSessionActive()) return;
     const ed = editableOf(e.target);
     if (!ed) return;
     let files = [...(e.clipboardData ? e.clipboardData.files : [])];
@@ -581,10 +615,26 @@
     return approvals.has(JSON.stringify([file.name, file.size, file.sha256]));
   }
 
+  function fileCheck(text, files) {
+    return files.length ? { op: "check", text, fileCount: files.length, format: SAFE_COPY, files } :
+      { op: "check", text, fileCount: 0 };
+  }
+
+  function preservesFormat(res, ext, format, index, bytes) {
+    const signature = ext === "pdf" ? [37,80,68,70,45] :
+      ext === "hwp" ? [208,207,17,224,161,177,26,225] : [80,75,3,4];
+    return res.format === format && res.name === `문서-${index}.masked.${ext}` &&
+      res.mime === (ext === "pdf" ? "application/pdf" : OFFICE_MIME[ext]) &&
+      typeof res.ocr === "boolean" && typeof res.truncated === "boolean" && res.strict === false &&
+      (ext !== "pdf" || Number.isInteger(res.pages) && res.pages >= 1 && res.pages <= 100) &&
+      signature.every((byte, offset) => bytes[offset] === byte);
+  }
+
   async function maskFiles(files, action) {
     const entries = [], problems = [];
-    for (const file of files) {
+    for (const [offset, file] of files.entries()) {
       if (!stillCurrent(action)) break;
+      const index = offset + 1;
       if (UNSCANNABLE.test(file.name) || /^image\//.test(file.type)) {
         problems.push("그림·압축·구형 오피스 파일은 가명 처리할 수 없어 제외했습니다.");
         call({ op: "note", code: "file-unscannable" });
@@ -595,9 +645,13 @@
         call({ op: "note", code: "file-too-large" });
         continue;
       }
+      const extension = /\.(pdf|xlsx|docx|pptx|hwp|hwpx)$/i.exec(file.name)?.[1].toLowerCase();
+      const format = extension === "pdf" ? "safe-pdf-v3" : extension ? "safe-office-v3" : undefined;
       let res;
       try {
-        res = await call({ op: "mask_file", name: file.name, data: await readBase64(file) });
+        const data = await readBase64(file);
+        if (!stillCurrent(action)) break;
+        res = await call({ op: "mask_file", name: file.name, data, ...(format ? { format, index } : {}) });
       } catch {
         res = { ok: false, error: "파일을 읽지 못했습니다." };
       }
@@ -611,9 +665,19 @@
         problems.push("가명 사본의 파일명이나 크기를 확인할 수 없어 제외했습니다.");
         continue;
       }
-      const bytes = Uint8Array.from(atob(res.data), (c) => c.charCodeAt(0));
+      let bytes;
+      try {
+        bytes = Uint8Array.from(atob(res.data), (c) => c.charCodeAt(0));
+      } catch {
+        problems.push("가명 사본의 파일 데이터를 확인할 수 없어 제외했습니다.");
+        continue;
+      }
       if (!bytes.length || bytes.length > MAX_BYTES) {
         problems.push("가명 사본이 비어 있거나 5MB를 넘어 제외했습니다.");
+        continue;
+      }
+      if (format && !preservesFormat(res, extension, format, index, bytes)) {
+        problems.push("원본 형식의 가명 사본을 확인할 수 없어 제외했습니다. PC 프로그램과 확장 버전을 확인하세요.");
         continue;
       }
       const masked = new File([bytes], res.name, { type: res.mime });
@@ -622,8 +686,10 @@
       const fingerprint = { name: masked.name, size: masked.size, sha256 };
       const counts = summary(res.counts);
       entries.push({
-        label: counts ? `${masked.name} · ${counts}` : masked.name,
+        label: [masked.name, extension === "pdf" ? `${res.pages}쪽` : "", counts].filter(Boolean).join(" · "),
         file: masked,
+        extension,
+        ocr: res.ocr === true,
         fingerprint,
         text: res.preview,
         truncated: res.truncated,
@@ -644,9 +710,12 @@
       if (!requireCurrent(action) || !entries.length) return;
       const accepted = await review({
         title: "첨부할 가명 사본 확인",
-        info: `파일 ${entries.length}개를 첨부합니다.${omitted ? ` 가명 처리되지 않은 ${omitted}개는 제외했습니다.` : ""} 미리보기에 나오지 않는 부분은 로컬에서 확인하십시오.`,
+        info: (entries.some(entry => entry.ocr) ?
+          "가명 사본을 저장해 그림에서 가려진 위치를 원본과 대조하세요. " : "") +
+          `파일 ${entries.length}개를 첨부합니다.${omitted ? ` 가명 처리되지 않은 ${omitted}개는 제외했습니다.` : ""} 미리보기에 나오지 않는 부분은 로컬에서 확인하십시오.`,
         approve: "가명 사본 첨부",
         entries,
+        seconds: entries.some(entry => entry.extension) ? APPROVAL_MS / 1000 : undefined,
       });
       if (!accepted || !requireCurrent(action)) return;
       const dt = new DataTransfer();
@@ -655,7 +724,7 @@
         dt.items.add(entry.file);
       }
       if (!inspectorReady()) return;
-      const checked = await call({ op: "check", text: "", fileCount: entries.length });
+      const checked = await call(fileCheck("", entries.map(entry => entry.fingerprint)));
       if (!requireCurrent(action) || !inspectorReady()) return;
       if (checked.ok !== true || checked.total !== 0 || checked.strict !== false) {
         showError({error: "보호 설정이나 검사 결과를 확인할 수 없어 첨부를 중단했습니다."});
@@ -668,7 +737,7 @@
   }
 
   window.addEventListener("drop", (e) => {
-    if (replaying || !e.dataTransfer || !e.dataTransfer.files.length) return;
+    if (replaying || !aiSessionActive() || !e.dataTransfer || !e.dataTransfer.files.length) return;
     const files = [...e.dataTransfer.files];
     if (files.every((f) => ours.has(f))) return;
     e.preventDefault();
@@ -703,7 +772,7 @@
   }
 
   window.addEventListener("change", (e) => {
-    if (!replaying) handleFileInput(e);
+    if (!replaying && aiSessionActive()) handleFileInput(e);
   }, true);
 
   // 승인한 토큰만 잠시 보관한다. 원문이나 복원된 값은 보관하지 않는다.
@@ -782,6 +851,7 @@
   }
 
   async function inspectReply(manual) {
+    if (!aiSessionActive()) return;
     const revision = ++replyRevision;
     const url = location.href;
     const selection = manual ? String(window.getSelection() || "") : "";
@@ -820,6 +890,7 @@
     if (!replySelector || !document.body || typeof MutationObserver === "undefined") return;
     let current;
     function schedule() {
+      if (!aiSessionActive()) return;
       ++replyRevision;
       clearTimeout(replyTimer);
       replyStatus("");
@@ -839,6 +910,7 @@
 
   // ── 명시적 실명 보기·복사 ──
   function restoreSelection(show) {
+    if (!aiSessionActive()) return;
     const text = String(window.getSelection() || "");
     if (LEGACY_TOKEN.test(text) || text.length > PREVIEW_LIMIT || selectionHasLink()) {
       notify("링크나 이전 형식 토큰이 없는 4,000자 이하의 일반 글을 선택하세요.", "warn");
@@ -912,7 +984,7 @@
     if (!Number.isSafeInteger(req?.id) || req.id < 1) return;
     let result;
     try {
-      if (typeof req.text !== "string" || req.text.length > MAX_CHECK_CHARS ||
+      if (!aiSessionActive() || typeof req.text !== "string" || req.text.length > MAX_CHECK_CHARS ||
           !Array.isArray(req.files) || req.files.length > MAX_FILE_COUNT) {
         result = { ok: false, error: "검사할 수 없는 요청이라 막았습니다." };
       } else {
@@ -920,12 +992,15 @@
         if (!req.files.every(wasApproved)) {
           result = { ok: false, code: "raw-upload", error: "승인한 가명 사본과 동일한 파일만 올릴 수 있습니다. 다시 첨부하고 확인하세요." };
         } else {
-          const res = await call({ op: "check", text: req.text, fileCount: req.files.length });
+          const generation = sessionGeneration;
+          const files = req.files.map(({ name, size, sha256 }) => ({ name, size, sha256 }));
+          const res = await call(fileCheck(req.text, files));
           // PC 검사 중에 승인 시간이 지났거나 탭 승인표에서 사라진 파일도 막는다.
           discardExpiredApprovals();
-          if (!req.files.every(wasApproved)) {
+          if (!aiSessionActive() || generation !== sessionGeneration || !req.files.every(wasApproved)) {
             result = { ok: false, code: "raw-upload", error: "가명 사본의 승인 시간이 지났습니다. 다시 첨부하고 확인하세요." };
-          } else if (res.ok === true && Number.isSafeInteger(res.total) && res.total >= 0) {
+          } else if (res.ok === true && (!files.length || res.strict === false) &&
+                     Number.isSafeInteger(res.total) && res.total >= 0) {
             result = { ok: true, total: res.total };
           } else {
             result = { ok: false, error: typeof res.error === "string" ? res.error : "PC 프로그램이 올바른 검사 결과를 반환하지 않았습니다." };
@@ -944,6 +1019,10 @@
     } catch {
       return;
     }
+    if (!aiSessionActive()) {
+      if (problem?.code === "login-required" && !aiSession.screen()) showLoginHint();
+      return;
+    }
     checkPage();
     if (problem?.code === "unreadable-request" || problem?.code === "check-failed") {
       const reason = problem.code === "unreadable-request" ? "내용을 검사할 수 없는 요청" : "요청 검사 실패";
@@ -960,6 +1039,10 @@
     } else if (problem?.code === "raw-upload") {
       notify("승인한 가명 사본을 확인할 수 없어 막았습니다. 다시 첨부하고 확인하세요.", "warn");
       call({ op: "note", code: problem.code });
+    } else if (problem?.code === "sensitive-background") {
+      const status = panel().requestStatus;
+      status.textContent = `사이트 백그라운드 요청 차단 ${++requestBlocks}건`;
+      status.hidden = false;
     } else if (problem?.code === "sensitive" && Number.isSafeInteger(problem.total) && problem.total > 0) {
       notify(`보호할 항목 ${problem.total}건이 남아 있어 막았습니다. 초안과 첨부를 수정한 뒤 다시 보내세요.`, "warn");
     }
@@ -967,6 +1050,46 @@
 
   // ── 연결·명부 상태 ──
   let statusSequence = 0;
+  let memberActive = false;
+  let sessionGeneration = 0;
+  let loginHint;
+  let loginHintTimer;
+
+  function showLoginHint() {
+    if (loginHint) return;
+    loginHint = document.createElement("pii-guard-login");
+    const root = loginHint.attachShadow({ mode: "closed" });
+    root.innerHTML = `<style>
+      div{position:fixed;right:16px;bottom:16px;z-index:2147483647;max-width:calc(100vw - 40px);
+          padding:10px 12px;border-radius:8px;background:#1f2937;color:white;font:13px sans-serif}
+    </style><div role="status">AI 사이트에 로그인한 뒤 대화나 파일 첨부를 다시 시도하세요.</div>`;
+    (document.body || document.documentElement).appendChild(loginHint);
+    loginHintTimer = setTimeout(clearLoginHint, 8000);
+  }
+
+  function clearLoginHint() {
+    clearTimeout(loginHintTimer);
+    loginHint?.remove();
+    loginHint = undefined;
+  }
+
+  function aiSessionActive() {
+    const active = Boolean(aiSession.ready());
+    if (memberActive !== active) {
+      memberActive = active;
+      ++sessionGeneration;
+      if (!active) {
+        resetApprovals();
+        if (ui) {
+          ui.notes.replaceChildren();
+          ui.diagnosis.hidden = true;
+        }
+      }
+    }
+    if (ui && ui.hostEl.hidden === active) ui.hostEl.hidden = !active;
+    if (loginHint && (active || aiSession.screen())) clearLoginHint();
+    return active;
+  }
   const rosterStatus = {
     none: "등록된 명부 없음",
     missing: "명부를 읽을 수 없음",
@@ -975,7 +1098,7 @@
 
   function connectionLost(res) {
     statusSequence += 1;
-    showStatus(res);
+    if (aiSessionActive()) showStatus(res);
   }
 
   function showStatus(res) {
@@ -993,14 +1116,17 @@
   }
 
   async function status() {
+    if (!aiSessionActive()) return;
+    const generation = sessionGeneration;
     const request = ++statusSequence;
     const res = await call({ op: "ping" });
-    if (request === statusSequence) showStatus(res);
+    if (request === statusSequence && aiSessionActive() && generation === sessionGeneration) showStatus(res);
   }
 
   document.addEventListener("visibilitychange", () => {
-    if (document.hidden) cancelPending();
-    else status();
+    if (document.hidden) {
+      if (!pending?.reviewingFileLocally) cancelPending();
+    } else status();
   });
   window.addEventListener("focus", status);
   window.addEventListener("blur", () => {
@@ -1015,6 +1141,17 @@
   function start() {
     status();
     observeReplies();
+    if (typeof MutationObserver !== "undefined") {
+      const observer = new MutationObserver(() => {
+        const previous = memberActive;
+        if (aiSessionActive() && !previous) status();
+      });
+      observer.observe(document.documentElement, {
+        subtree: true, childList: true, attributes: true,
+        attributeFilter: ["data-testid", "href", "hidden", "inert", "aria-hidden",
+                          "aria-haspopup", "aria-label", "type", "autocomplete", "open"],
+      });
+    }
   }
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start, { once: true });
   else start();

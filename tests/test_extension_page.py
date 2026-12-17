@@ -108,3 +108,33 @@ def test_aborted_fetch_keeps_site_reason_without_sending_or_reporting(results, c
 
 def test_unrelated_site_not_checked(results):
     assert results["other_site_ignored"]["sent"] and not results["other_site_ignored"]["checked"]
+
+
+@pytest.mark.parametrize("transport", ["fetch", "xhr"])
+def test_auth_works_without_inspection_while_conversation_requires_login(results, transport):
+    for name in ("auth", "modal"):
+        result = results[f"{name}_{transport}"]
+        assert result["sent"] and "password=samplevalue" in result["body"]
+        assert not result["checked"] and not result["blocked"]
+    assert results[f"auth_location_{transport}"].endswith("?next=%2F%3Futm_content%3D180000000000")
+    for name in ("guest", "guest_upload"):
+        result = results[f"{name}_{transport}"]
+        assert not result["sent"] and not result["checked"] and result["blocked"] == ["login-required"]
+    result = results[f"logout_{transport}"]
+    assert result["checked"] == "synthetic message"
+    assert not result["sent"] and result["blocked"] == ["login-required"]
+
+
+@pytest.mark.parametrize("transport", ["fetch", "xhr"])
+def test_background_detection_blocks_without_chat_warning(results, transport):
+    result = results[f"background_{transport}"]
+    assert not result["sent"] and result["blocked"] == ["sensitive-background"]
+
+
+def test_login_session_identical_in_chrome_worlds():
+    extension = ROOT / "extension"
+    scripts = json.loads((extension / "manifest.json").read_text(encoding="utf-8"))["content_scripts"]
+    main, isolated = scripts
+    assert main["world"] == "MAIN" and main["js"] == ["session.js", "page.js"]
+    assert isolated["js"] == ["session-isolated.js", "content.js"]
+    assert (extension / "session.js").read_bytes() == (extension / "session-isolated.js").read_bytes()

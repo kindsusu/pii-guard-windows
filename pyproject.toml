@@ -1,6 +1,6 @@
 [project]
 name = "pii-guard"
-version = "1.9.7"
+version = "2.0.0"
 description = "AI에 보내기 전 개인정보를 PC에서 가명 토큰으로 바꾸고 결과를 복원하는 도구"
 requires-python = ">=3.12,<3.13"
 license = "MIT"
@@ -10,6 +10,9 @@ dependencies = [
     "presidio-anonymizer>=2.2.360",
     "spacy>=3.8,<3.9",
     "openpyxl>=3.1",
+    "lxml>=5.3,<7",
+    "pypdfium2==5.13.0",
+    "reportlab>=4.4.10,<5",
     "regex>=2023.0",
     "pillow>=10",
     "pystray>=0.19.5; sys_platform == 'win32'",
@@ -19,7 +22,7 @@ dependencies = [
 pii-guard = "pii_guard.cli:main"
 
 [project.optional-dependencies]
-dev = ["pytest>=8"]
+dev = ["pytest>=8", "python-docx>=1.1,<2", "python-pptx>=1,<2", "xlsxwriter>=3.2,<4"]
 bundle = ["pyinstaller>=6"]
 
 [build-system]

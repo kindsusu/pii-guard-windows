@@ -144,7 +144,7 @@ with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as temp:
         assert "[전화_" in recognized and "2345-6789" not in recognized
         assert (installed.parent / "THIRD-PARTY-NOTICES.txt").is_file()
         failures = []
-        for script, limit in [("korean_ocr_smoke.py", 300), ("browser_smoke.py", 240)]:
+        for script, limit in [("korean_ocr_smoke.py", 300), ("browser_smoke.py", 540)]:
             try:
                 subprocess.run([sys.executable, str(Path(__file__).with_name(script))],
                                env={**os.environ, "PATH": full_path}, check=True, timeout=limit)

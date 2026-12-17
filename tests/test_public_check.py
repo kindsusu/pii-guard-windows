@@ -30,7 +30,11 @@ def test_public_defaults_and_inventory():
     names = (root / guard.MANIFEST).read_text(encoding="utf-8").splitlines()
     files = {name: (root / name).read_bytes() for name in names}
     guard.validate(files)
+    manifest = files["extension/manifest.json"]
     for change in ({"extra.txt": b"unreviewed"}, {guard.SETTINGS: b"{}"},
+                   {"extension/manifest.json": manifest.replace(b'"version": "', b'"version": "99.')},
+                   {"extension/manifest.json": manifest.replace(b'"storage"', b'"tabs"')},
+                   {"extension/manifest.json": manifest.replace(b'https://claude.ai/*', b'<all_urls>')},
                    {"extension/icons/icon16.png": b"other image"},
                    {"extension/background.js": b"const HOST = 'alternate';"}):
         with pytest.raises(guard.Refused):
@@ -70,6 +74,6 @@ def test_store_package(tmp_path, monkeypatch):
         assert set(manifest["host_permissions"]) == sites
         assert all(set(script["matches"]) == sites for script in manifest["content_scripts"])
         assert set(archive.namelist()) == {
-            "manifest.json", "background.js", "content.js", "page.js",
+            "manifest.json", "background.js", "content.js", "page.js", "session.js", "session-isolated.js",
             *(f"icons/icon{size}.png" for size in (16, 32, 48, 128)),
         }

@@ -1,6 +1,7 @@
 // 지원 사이트의 요청을 보내기 전에 본문과 승인된 가명 첨부를 확인한다.
 // 첨부 승인표와 PC 프로그램 연결은 별도의 브라우저 실행 환경(content.js)에 둔다.
 (() => {
+  const aiSession = globalThis.piiGuardAiSession;
   const WATCH = /completion|chat_conversations|upload|convert_document|\/files|\/api\/send|\/api\/upload|backend-api|oaiusercontent|content-push\.googleapis/i;
   const UPLOAD_PATH = /\/(?:files|upload|convert_document)(?:\/|$)/i;
   const UPLOAD_HOST = /(?:^|\.)oaiusercontent\.com$|^content-push\.googleapis\.com$/i;
@@ -10,6 +11,28 @@
   const MAX_TEXT_CHARS = 2 * 1024 * 1024;
   const CHECK_FAILED = { code: "check-failed", message: "pii-guard 검사에 실패해 막았습니다." };
   const UNREADABLE = { code: "unreadable-request", message: "pii-guard: 내용을 검사할 수 없는 요청이라 막았습니다." };
+
+  const CHATGPT = "https://chatgpt.com";
+  const authEndpoint = /^(?:\/(?:api|backend-api|backend-anon))?\/auth\/(?:login|log-in|signin|sign-in|signup|sign-up|logout|log-out|signout|sign-out|verify|verify-email|verify-phone|callback(?:\/(?:credentials|google|apple|saml|okta))?|token|session|mfa(?:\/(?:challenge|verify))?)\/?$/i;
+  const directAuthEndpoint = /^\/(?:login|log-in|signin|sign-in|signup|sign-up|logout|log-out|signout|sign-out|verify)(?:\/(?:email|phone|code|otp))?\/?$/i;
+
+  function authRequest(url, method) {
+    if (!/^(?:POST|PUT|PATCH)$/i.test(method)) return false;
+    const from = new URL(location.href);
+    const target = new URL(url, from);
+    if (![CHATGPT, "https://claude.ai", "https://gemini.google.com"].includes(from.origin) || target.username || target.password) return false;
+    if (target.origin === from.origin) {
+      return authEndpoint.test(target.pathname) || directAuthEndpoint.test(target.pathname);
+    }
+    if (from.origin === "https://chatgpt.com" && target.origin === "https://auth.openai.com") {
+      return authEndpoint.test(target.pathname) || directAuthEndpoint.test(target.pathname) ||
+        /^\/(?:oauth\/token|u\/(?:login|signup)(?:\/(?:identifier|password|passwordless-email-challenge))?)\/?$/i.test(target.pathname);
+    }
+    if (target.origin === "https://accounts.google.com") {
+      return /^\/(?:v3\/signin\/(?:identifier|challenge\/(?:pwd|totp))|_\/signin\/sl\/lookup)\/?$/i.test(target.pathname);
+    }
+    return false;
+  }
 
   document.addEventListener("pii-guard:probe", () => {
     document.dispatchEvent(new CustomEvent("pii-guard:ready"));
@@ -215,8 +238,43 @@
     }
   }
 
-  function needsCheck(url, method) {
-    return /^(POST|PUT|PATCH)$/i.test(method) && watched(url);
+  const LOGIN_REQUIRED = { code: "login-required",
+    message: "AI 사이트에 로그인한 뒤 대화나 파일 첨부를 다시 시도하세요." };
+
+  function userRequest(url, hasFiles) {
+    if (hasFiles) return true;
+    try {
+      const target = new URL(url, location.href);
+      const { pathname, hostname, origin } = target;
+      if (UPLOAD_HOST.test(hostname) || UPLOAD_PATH.test(pathname)) return true;
+      if (origin !== location.origin) return false;
+      return pathname === "/api/send" ||
+        (origin === CHATGPT && /^\/backend-(?:api|anon)\/(?:f\/)?conversation(?:\/prepare)?\/?$/.test(pathname)) ||
+        (origin === "https://claude.ai" && /\/chat_conversations\/[^/]+\/(?:completion|retry_completion)\/?$/.test(pathname)) ||
+        (origin === "https://gemini.google.com" && /\/StreamGenerate\/?$/.test(pathname));
+    } catch {
+      return true;
+    }
+  }
+
+  function requestMode(url, method, hasFiles = false) {
+    if (!/^(POST|PUT|PATCH)$/i.test(method) || !watched(url)) return "ignore";
+    try {
+      if (!hasFiles && authRequest(url, method)) return "ignore";
+      if (aiSession.ready()) return "check";
+    } catch {
+      return "blocked";
+    }
+    return userRequest(url, hasFiles) ? "blocked" : "ignore";
+  }
+
+  function containsFile(body) {
+    return body instanceof Blob || (body instanceof FormData &&
+      Array.from(body.values()).some(value => value instanceof Blob));
+  }
+
+  function isMember() {
+    return !!aiSession.ready();
   }
 
   async function verdict(parts, signal) {
@@ -237,8 +295,11 @@
     return null;
   }
 
-  function report(problem) {
-    document.dispatchEvent(new CustomEvent("pii-guard:blocked", { detail: JSON.stringify(problem) }));
+  function report(problem, url, hasFiles = false) {
+    if (problem === LOGIN_REQUIRED && aiSession.screen()) return;
+    const notice = problem.code === "sensitive" && !userRequest(url, hasFiles) ?
+      { code: "sensitive-background" } : problem;
+    document.dispatchEvent(new CustomEvent("pii-guard:blocked", { detail: JSON.stringify(notice) }));
   }
 
   const originalFetch = window.fetch;
@@ -246,21 +307,30 @@
     const url = input instanceof Request ? input.url : String(input);
     const options = init == null ? undefined : { ...init };
     const method = options?.method ?? (input instanceof Request ? input.method : "GET");
-    if (!needsCheck(url, method)) return originalFetch.call(this, input, options);
+    const hasFiles = containsFile(options?.body) ||
+      (input instanceof Request && /^multipart\/form-data\b/i.test(input.headers.get("Content-Type") || ""));
+    const mode = requestMode(url, method, hasFiles);
+    if (mode === "ignore") return originalFetch.call(this, input, options);
+    if (mode === "blocked") {
+      report(LOGIN_REQUIRED, url, hasFiles);
+      throw new TypeError(LOGIN_REQUIRED.message);
+    }
     const signal = options?.signal === undefined && input instanceof Request ? input.signal : options?.signal;
     signal?.throwIfAborted();
     let request;
     let problem;
     try {
       request = new Request(input, options);
-      problem = await verdict(await inspectRequest(request, options?.body), request.signal);
+      const parts = await inspectRequest(request, options?.body);
+      problem = isMember() ? await verdict(parts, request.signal) : LOGIN_REQUIRED;
     } catch {
       problem = UNREADABLE;
     }
     request?.signal.throwIfAborted();
     signal?.throwIfAborted();
+    if (!isMember()) problem = LOGIN_REQUIRED;
     if (problem) {
-      report(problem);
+      report(problem, url, hasFiles);
       throw new TypeError(problem.message);
     }
     return originalFetch.call(this, request);
@@ -298,10 +368,21 @@
   };
   xhr.send = function (body) {
     const info = xhrs.get(this);
-    if (!info || !needsCheck(info.url, info.method)) return send.call(this, body);
+    if (!info) return send.call(this, body);
+    const hasFiles = containsFile(body);
+    const mode = requestMode(info.url, info.method, hasFiles);
+    if (mode === "ignore") return send.call(this, body);
+    if (mode === "blocked") {
+      report(LOGIN_REQUIRED, info.url, hasFiles);
+      if (info.synchronous) throw new TypeError(LOGIN_REQUIRED.message);
+      queueMicrotask(() => {
+        if (xhrs.get(this) === info) this.dispatchEvent(new ProgressEvent("error"));
+      });
+      return;
+    }
     if (info.inspection) throw new DOMException("요청을 검사하고 있습니다.", "InvalidStateError");
     if (info.synchronous) {
-      report(UNREADABLE);
+      report(UNREADABLE, info.url, hasFiles);
       throw new TypeError(UNREADABLE.message);
     }
     info.inspection = new AbortController();
@@ -309,13 +390,15 @@
     let snapshot;
     const inspect = async () => {
       snapshot = copyBody(body);
-      return verdict(await inspectBody(snapshot), signal);
+      const parts = await inspectBody(snapshot);
+      return isMember() ? verdict(parts, signal) : LOGIN_REQUIRED;
     };
     inspect().catch(() => UNREADABLE).then((problem) => {
       // 검사 중 open/abort가 호출된 요청은 보낼 수 없다.
       if (signal.aborted || xhrs.get(this) !== info) return;
+      if (!isMember()) problem = LOGIN_REQUIRED;
       if (problem) {
-        report(problem);
+        report(problem, info.url, hasFiles);
         this.dispatchEvent(new ProgressEvent("error"));
         return;
       }
@@ -328,7 +411,7 @@
   if (navigator.sendBeacon) {
     const beacon = navigator.sendBeacon.bind(navigator);
     navigator.sendBeacon = function (url, data) {
-      if (data != null && watched(String(url))) return false;
+      if (data != null && requestMode(String(url), "POST", containsFile(data)) !== "ignore") return false;
       return beacon(url, data);
     };
   }

@@ -14,6 +14,7 @@ if (not __debug__ or sys.platform != "win32" or os.getenv("GITHUB_ACTIONS") != "
 import winreg
 
 from playwright.sync_api import TimeoutError, sync_playwright
+from browser_smoke import ReviewPanel
 
 # Independent expectations, so the installer cannot silently substitute a development ID.
 STORES = {
@@ -62,6 +63,7 @@ def exercise(context, extension_id, version, channel, profile, installer):
     # Exercise the actual content script, not a mocked port or the unpacked build.
     html = """<!doctype html><meta charset="utf-8">
     <textarea id="prompt-textarea"></textarea><button aria-label="Send">Send</button>
+    <span data-testid="profile-button">Synthetic account</span>
     <input type="file"><script>
       window.sent = [];
       document.querySelector('button').onclick = () => window.sent.push(document.querySelector('textarea').value);
@@ -84,19 +86,30 @@ def exercise(context, extension_id, version, channel, profile, installer):
         raise AssertionError("Store content script not active")
     print("Store content script active on local synthetic page.", flush=True)
     sample = "010-1234-5678"
+    # Both the older two-click UI and the newer review dialog are in circulation.
+    panel = None if manifest["version"] == "1.1.0" else ReviewPanel(context, page)
     field = page.locator("textarea")
     field.fill(sample)
     page.locator("button").click()
-    page.wait_for_function("() => document.querySelector('textarea').value.includes('[전화_')")
-    masked = field.input_value()
-    assert sample not in masked and page.evaluate("window.sent") == []
+    if panel:
+        panel.review("전송 전 가명 내용 확인", sample)
+        assert page.evaluate("window.sent") == [] and field.input_value() == sample
+        panel.click("approve")
+    else:
+        page.wait_for_function("() => document.querySelector('textarea').value.includes('[전화_')")
+        assert sample not in field.input_value() and page.evaluate("window.sent") == []
+        page.wait_for_timeout(750)
+        page.locator("button").click()
     print(f"Verified {channel} native masking and first-send interception with {version}", flush=True)
-    page.wait_for_timeout(750)
-    page.locator("button").click()
     page.wait_for_function("() => window.sent.length > 0")
-    assert page.evaluate("window.sent") == [masked]
+    masked = field.input_value()
+    assert "[전화_" in masked and sample not in masked and page.evaluate("window.sent") == [masked]
     page.locator("input").set_input_files({"name": "sample.txt", "mimeType": "text/plain",
                                            "buffer": sample.encode("utf-8")})
+    if panel:
+        panel.review("첨부할 가명 사본 확인", sample)
+        assert page.evaluate("window.attachment === undefined")
+        panel.click("approve")
     page.wait_for_function("() => window.attachment !== undefined")
     name, output = page.evaluate("window.attachment")
     assert name.endswith(".masked.txt") and "[전화_" in output and sample not in output
@@ -108,8 +121,16 @@ def exercise(context, extension_id, version, channel, profile, installer):
                     "/NOCLOSEAPPLICATIONS"], check=True, timeout=180)
     assert field.input_value() == draft and page.evaluate("window.sent") == [masked]
     page.locator("button").click()
-    page.wait_for_function("() => document.querySelector('textarea').value.includes('[전화_')")
-    assert "2222-3333" not in field.input_value() and page.evaluate("window.sent") == [masked]
+    if panel:
+        panel.review("전송 전 가명 내용 확인", "010-2222-3333")
+        panel.click("cancel")
+        panel.wait_for(lambda: not panel.dialog(), "review cancelled")
+        assert field.input_value() == draft
+        panel.cdp.detach()
+    else:
+        page.wait_for_function("() => document.querySelector('textarea').value.includes('[전화_')")
+        assert "2222-3333" not in field.input_value()
+    assert page.evaluate("window.sent") == [masked]
     print("Verified draft preservation and native reconnection after in-place install.", flush=True)
 
 

@@ -2,18 +2,31 @@
 
 from __future__ import annotations
 
+import io
+import json
+import math
 import os
 import shutil
+import struct
 import subprocess
 import time
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from PIL.Image import Image
 
 IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp"})
 SUPPORTED_SUFFIXES = IMAGE_SUFFIXES | {".pdf"}
 LANGUAGES = {"ko": "ko-KR", "en": "en-US"}
 MAX_PAGES = 100
 TIMEOUT_SECONDS = 300
+_MAX_RASTER_BYTES = 40 * 1024 * 1024
+_MAX_RASTER_DIMENSION = 4096
+_MAX_WORD_OUTPUT = 2 * 1024 * 1024
+_MAX_WORDS = 10_000
+_MAX_WORD_LENGTH = 512
 
 # 배포 EXE와 소스 설치 모두 같은 코드를 쓰도록 고정된 명령으로 포함한다.
 # 문서 경로와 언어는 환경으로 넘긴다. 문서의 내용은 명령이나 임시 파일에 들어가지 않는다.
@@ -201,6 +214,79 @@ def _local_command() -> list[str] | None:
     if node.is_file() and script.is_file() and data.is_file():
         return [str(node), str(script)]
     return None
+
+
+def recognize_words(
+    image: Image, *, timeout: float = TIMEOUT_SECONDS,
+) -> list[list[tuple[str, tuple[int, int, int, int]]]]:
+    """한 장의 이미지를 한국어 오프라인 OCR로 읽고 각 단어의 픽셀 범위를 반환한다."""
+    width, height = image.size
+    if not (0 < width <= _MAX_RASTER_DIMENSION and 0 < height <= _MAX_RASTER_DIMENSION):
+        raise OcrError("OCR 이미지의 크기가 허용 범위를 벗어났습니다.")
+    if not (math.isfinite(timeout) and 0 < timeout <= TIMEOUT_SECONDS):
+        raise OcrError("OCR 시간 제한이 허용 범위를 벗어났습니다.")
+    command = _local_command()
+    if not command:
+        raise OcrError("한국어 오프라인 OCR을 시작하지 못했습니다. 프로그램을 다시 설치하십시오.")
+    try:
+        with io.BytesIO() as buffer:
+            pixels = image.convert("RGB")
+            try:
+                pixels.info.clear()
+                pixels.save(buffer, format="PNG")
+            finally:
+                pixels.close()
+            frame = buffer.getvalue()
+        if not 0 < len(frame) <= _MAX_RASTER_BYTES:
+            raise OcrError("OCR 이미지의 용량이 허용 범위를 벗어났습니다.")
+        run = subprocess.run(
+            [*command, "--words"], input=struct.pack("<I", len(frame)) + frame + b"\0" * 4,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            env={key: value for key, value in os.environ.items()
+                 if key.upper() not in {"NODE_OPTIONS", "NODE_PATH", "PII_GUARD_OCR_INPUT"}},
+            timeout=timeout, check=False, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except subprocess.TimeoutExpired:
+        raise OcrError("OCR 시간 제한을 넘었습니다. 문서를 나누거나 원본을 수동으로 확인하십시오.") from None
+    except (OSError, ValueError):
+        raise OcrError("한국어 오프라인 OCR을 시작하지 못했습니다.") from None
+    if run.returncode == 25:
+        raise OcrError("한국어 오프라인 OCR을 시작하지 못했습니다. 프로그램을 다시 설치하십시오.")
+    if run.returncode or not 0 < len(run.stdout) <= _MAX_WORD_OUTPUT:
+        raise OcrError("OCR 좌표를 확인하지 못했습니다. 파일이나 스캔 상태를 확인하십시오.")
+    try:
+        return _word_layout(json.loads(run.stdout.decode("utf-8")), width, height)
+    except (UnicodeError, ValueError, RecursionError):
+        raise OcrError("OCR 좌표를 확인하지 못했습니다. 파일이나 스캔 상태를 확인하십시오.") from None
+
+
+def _word_layout(data, width: int, height: int):
+    if not isinstance(data, list) or len(data) > _MAX_WORDS:
+        raise ValueError
+    result = []
+    count = 0
+    for line in data:
+        if not isinstance(line, list) or not line:
+            raise ValueError
+        count += len(line)
+        if count > _MAX_WORDS:
+            raise ValueError
+        words = []
+        for item in line:
+            if not isinstance(item, list) or len(item) != 2:
+                raise ValueError
+            word, box = item
+            if (not isinstance(word, str) or not 0 < len(word) <= _MAX_WORD_LENGTH or not word.strip()
+                    or not word.isprintable() or "\ufffd" in word):
+                raise ValueError
+            if not isinstance(box, list) or len(box) != 4 or any(type(coord) is not int for coord in box):
+                raise ValueError
+            x0, y0, x1, y1 = box
+            if not (0 <= x0 < x1 <= width and 0 <= y0 < y1 <= height):
+                raise ValueError
+            words.append((word, (x0, y0, x1, y1)))
+        result.append(words)
+    return result
 
 
 def _recognize_local(
