@@ -3,6 +3,7 @@
 LICENSE
 README.md
 docs/pii-rules.md
+docs/privacy.md
 extension/background.js
 extension/content.js
 extension/icons/icon.svg
