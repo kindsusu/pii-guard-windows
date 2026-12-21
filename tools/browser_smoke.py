@@ -478,6 +478,128 @@ def verify_pdf_attachment(page, receiver, site, panel):
 
 
 
+def image_fixture(*, has_phone):
+    from PIL import Image, ImageDraw, ImageFont, PngImagePlugin
+
+    image = Image.new("RGB", (840, 218), "#f6f7fb")
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((0, 0, 839, 34), fill="#dbe9ff")
+    draw.text((16, 8), "Sample Desktop", font=ImageFont.load_default(18), fill="black")
+    draw.text((24, 57), r"C:\Sample\Programs\Sample Tool 5.1.lnk",
+              font=ImageFont.load_default(19), fill="black")
+    draw.text((24, 94), "Windows cannot find the specified file.",
+              font=ImageFont.load_default(19), fill="black")
+    phone_box = None
+    if has_phone:
+        draw.text((24, 151), "Phone:", font=ImageFont.load_default(23), fill="black")
+        phone_font = ImageFont.load_default(31)
+        origin = (148, 143)
+        draw.text(origin, FAKE_FILE_PHONE, font=phone_font, fill="black")
+        phone_box = draw.textbbox(origin, FAKE_FILE_PHONE, font=phone_font)
+    # Check that the pixels can be preserved while ancillary data is discarded.
+    metadata = PngImagePlugin.PngInfo()
+    metadata.add_text("Comment", "Synthetic image fixture metadata")
+    out = io.BytesIO()
+    image.save(out, format="PNG", pnginfo=metadata)
+    return out.getvalue(), phone_box
+
+
+def check_image_pixels(baseline, result, phone_box):
+    from PIL import Image, ImageChops
+
+    with Image.open(io.BytesIO(baseline)) as before, Image.open(io.BytesIO(result)) as after:
+        assert after.format == "PNG" and before.size == after.size
+        assert "Comment" not in after.info
+        rgb = after.convert("RGB")
+        original = before.convert("RGB")
+        changed = ImageChops.difference(original, rgb).getbbox()
+        if phone_box is None:
+            assert changed is None, "Error dialog without PII changed during masking"
+            return
+        assert changed is not None, "Image with a phone number was not masked"
+        l, t, r, b = phone_box
+        # OCR boxes can include some padding, but should stay near the number.
+        assert l - 14 <= changed[0] < changed[2] <= r + 14
+        assert t - 14 <= changed[1] < changed[3] <= b + 14
+        # The prior number's ink and antialiasing should be under opaque black pixels.
+        source_ink = original.crop(phone_box).convert("L").tobytes()
+        result_ink = rgb.crop(phone_box).convert("L").tobytes()
+        assert all(new == 0 for old, new in zip(source_ink, result_ink, strict=True) if old < 225)
+
+
+def rendered_image_preview(panel, node):
+    remote = panel.cdp.send("DOM.resolveNode", {"backendNodeId": node["backendNodeId"]})["object"]
+    object_id = remote["objectId"]
+    try:
+        value = panel.cdp.send("Runtime.callFunctionOn", {
+            "objectId": object_id,
+            "functionDeclaration": """function () {
+              return this.hidden ? null : this.toDataURL("image/png");
+            }""",
+            "returnByValue": True,
+        })
+        assert "exceptionDetails" not in value, "Cannot read rendered image preview pixels"
+        return value["result"].get("value")
+    finally:
+        panel.cdp.send("Runtime.releaseObject", {"objectId": object_id})
+
+
+def verify_image_attachment(page, receiver, site, panel):
+    from PIL import Image, ImageChops
+
+    selections = int(page.locator("#file-count").inner_text())
+    for has_phone in (False, True):
+        original, phone_box = image_fixture(has_phone=has_phone)
+        page.locator("#attachment").set_input_files({
+            "name": "original.png", "mimeType": "image/png", "buffer": original,
+        })
+        dialog = panel.wait_for(panel.dialog, "installed image review", timeout=40_000)
+        assert not receiver.requests and int(page.locator("#file-count").inner_text()) == selections
+        assert page.locator("#attachment").evaluate("(input) => input.files.length") == 0
+
+        def rendered():
+            opened = panel.dialog()
+            canvas = find(opened, lambda node: node.get("localName") == "canvas"
+                          and "hidden" not in attrs(node)) if opened else None
+            return rendered_image_preview(panel, canvas) if canvas else None
+
+        raster = panel.wait_for(rendered, "decoded image preview")
+        assert raster.startswith("data:image/png;base64,")
+        preview = base64.b64decode(raster.split(",", 1)[1], validate=True)
+        check_image_pixels(original, preview, phone_box)
+        if not has_phone:
+            assert "자동 탐지된 항목 없음" in content(dialog)
+            zoom = find(panel.dialog(), lambda node: node.get("localName") == "button"
+                        and content(node) == "원본 크기")
+            assert zoom and attrs(zoom).get("aria-pressed") == "false"
+            panel.click_node(zoom)
+            panel.wait_for(lambda: panel.node(lambda node: node.get("localName") == "canvas"
+                           and "actual-size" in attrs(node).get("class", "").split()), "actual-size image")
+            fit = find(panel.dialog(), lambda node: node.get("localName") == "button"
+                       and content(node) == "창 너비에 맞춤")
+            assert fit and attrs(fit).get("aria-pressed") == "true"
+            panel.click_node(fit)
+            panel.click("cancel")
+            assert not receiver.requests and int(page.locator("#file-count").inner_text()) == selections
+            continue
+
+        panel.click("approve")
+        panel.wait_for(lambda: receiver.requests, "approved PNG attachment")
+        content_type, _ = receiver.single(site, UPLOAD_PATH)
+        assert content_type.startswith("multipart/form-data;")
+        assert int(page.locator("#file-count").inner_text()) == selections + 1
+        (name, data, mime), = page.evaluate("window.fixtureFiles")
+        assert name == "이미지-1.masked.png" and mime == "image/png"
+        masked = base64.b64decode(data, validate=True)
+        check_image_pixels(original, masked, phone_box)
+        with Image.open(io.BytesIO(preview)) as shown, Image.open(io.BytesIO(masked)) as sent:
+            assert ImageChops.difference(shown.convert("RGB"), sent.convert("RGB")).getbbox() is None
+        verify_approved_upload(page, receiver, site, original, masked, mime)
+
+    print("Verified installed image review, unchanged error dialog, local phone masking and approved bytes.",
+          flush=True)
+
+
 def office_fixtures():
     """Generate editable documents with a split phone, styled table, or slide geometry."""
     from docx import Document
@@ -745,6 +867,7 @@ def main():
                     if site.name == "ChatGPT":
                         verify_attachment(page, receiver, site, panel)
                         verify_pdf_attachment(page, receiver, site, panel)
+                        verify_image_attachment(page, receiver, site, panel)
                         verify_office_attachment(page, receiver, site, panel)
                     panel.cdp.detach()
                     print(f"Verified offline {site.name} fixture in Chromium with the installed native host", flush=True)

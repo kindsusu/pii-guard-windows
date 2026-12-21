@@ -395,7 +395,24 @@ async function idleAndRefresh() {
   assert.equal(fixture({id: "cbgnbnkcajfegcacinppmajoebdfploc"}).refresh, undefined);
 }
 
-const tests = [idleAndRefresh, nativeResponses, fullSizeKoreanAttachment, attachmentSenderAndNativeFormat, nativeAttachmentPortLivesThroughReview, duplicateOrMissingSequences, invalidFramesAndPayloads,
+async function safeImageResponses() {
+  const f = fixture();
+  const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+  const good = {format: "safe-image-v3", name: "이미지-2.masked.png", preview: "", data: png,
+    mime: "image/png", truncated: false, strict: false, ocr: true, counts: {"전화": 1}};
+  for (const changes of [{}, {mime: "text/plain"}, {name: "이미지-1.masked.png"}, {data: "YQ=="},
+                        {format: "safe-text-v3"}, {preview: "OCR 텍스트"}, {truncated: true},
+                        {ocr: false}, {strict: undefined}, {counts: {"전화": -1}}]) {
+    const request = f.request("mask_file", {format: "safe-image-v3", index: 2, name: "source.png"});
+    f.port.emitResponse(f.lastRequest.id, success({...good, ...changes}));
+    assert.equal((await request).ok, Object.keys(changes).length === 0);
+  }
+  const office = f.request("mask_file", {format: "safe-office-v3", index: 2, name: "source.docx"});
+  f.port.emitResponse(f.lastRequest.id, success(good));
+  assert.equal((await office).ok, false);
+}
+
+const tests = [safeImageResponses, idleAndRefresh, nativeResponses, fullSizeKoreanAttachment, attachmentSenderAndNativeFormat, nativeAttachmentPortLivesThroughReview, duplicateOrMissingSequences, invalidFramesAndPayloads,
   versionErrorAndSafeFailure, currentRequestsOnly, timeoutDiscardsLateResponse, disconnectAndQueueLimit];
 for (const test of tests) await test();
 console.log(`${tests.length} native messaging scenarios passed`);

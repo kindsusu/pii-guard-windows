@@ -261,8 +261,11 @@ class Host:
                 if request.get("format") is not None:
                     if site is None:
                         raise Blocked("파일을 첨부할 사이트를 확인할 수 없습니다.")
-                    with document_batch(self._aliases.select(request)):
-                        out = self._layout_copy(request)
+                    if request["format"] == "safe-image-v3":
+                        out = self._image_copy(request, strict)
+                    else:
+                        with document_batch(self._aliases.select(request)):
+                            out = self._layout_copy(request)
                 else:
                     out = self.mask_file(str(request.get("name") or "file"), str(request.get("data") or ""))
                 if site:
@@ -309,6 +312,33 @@ class Host:
                        for k, expiry in self._converted.items()):
                 return False
         return True
+
+    def _image_copy(self, request, strict):
+        from pii_guard.hooks import Blocked
+        from pii_guard.image_copy import IMAGE_SUFFIXES, redact_image
+
+        name, index = request.get("name"), request.get("index")
+        if (not isinstance(name, str) or not 1 <= len(name) <= 255 or "\x00" in name
+                or type(index) is not int or not 1 <= index <= 16):
+            raise Blocked("이미지 이름이나 첨부 순서를 확인할 수 없습니다.")
+        suffix = Path(name).suffix.lower()
+        if suffix not in IMAGE_SUFFIXES:
+            raise Blocked("지원하는 이미지 파일을 선택하세요.")
+        encoded = request.get("data")
+        if not isinstance(encoded, str) or not 0 < len(encoded) <= 4 * ((MAX_FILE_BYTES + 2) // 3):
+            raise Blocked("내용이 있는 5MB 이하 이미지를 선택하세요.")
+        raw = base64.b64decode(encoded, validate=True)
+        if not 0 < len(raw) <= MAX_FILE_BYTES:
+            raise Blocked("내용이 있는 5MB 이하 이미지를 선택하세요.")
+        result = redact_image(self.guard, raw, suffix)
+        if not 0 < len(result.data) <= MAX_FILE_BYTES:
+            raise Blocked("이미지 사본이 5MB를 넘었습니다. 필요한 영역만 잘라 첨부하세요.")
+        if not result.data.startswith(b"\x89PNG\r\n\x1a\n"):
+            raise Blocked("검사한 PNG 사본을 확인하지 못했습니다.")
+        return {"ok": True, "strict": strict, "format": "safe-image-v3",
+                "name": f"이미지-{index}.masked.png", "preview": "", "truncated": False,
+                "counts": result.counts, "ocr": True, "data": base64.b64encode(result.data).decode("ascii"),
+                "mime": "image/png"}
 
     def _layout_copy(self, request):
         from pii_guard.hooks import Blocked

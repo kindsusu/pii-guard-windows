@@ -14,7 +14,15 @@
   const TOKEN = new RegExp(String.raw`(?:\[\s*${PREFIX}\s*_\s*[A-Z]{12}\s*_\s*\d{4,}\s*\]|(?<![\[\p{L}\p{N}_])${PREFIX}\s*_\s*[A-Z]{12}\s*_\s*\d{4,}(?![\d\]]))`, "u");
   const LEGACY_TOKEN = new RegExp(String.raw`(?:\[\s*${PREFIX}\s*_\s*\d{4,}\s*\]|(?<![\[\p{L}\p{N}_])${PREFIX}_\d{4,}(?![\d\]]))`, "u");
   const PREVIEW_LIMIT = 4000;
-  const UNSCANNABLE = /\.(xls|xlsm|xlsb|doc|docm|ppt|pptm|png|jpe?g|gif|bmp|webp|tiff?|heic|zip|7z|egg|alz)$/i;
+  const UNSCANNABLE = /\.(xls|xlsm|xlsb|doc|docm|ppt|pptm|heic|zip|7z|egg|alz)$/i;
+  const IMAGE_V3 = "safe-image-v3";
+  const IMAGE_SUFFIX = /\.(?:png|jpe?g|bmp|tiff?|webp|gif)$/i;
+  const IMAGE_SUFFIX_BY_MIME = {
+    "image/png": "png", "image/jpeg": "jpg", "image/bmp": "bmp",
+    "image/tiff": "tiff", "image/webp": "webp", "image/gif": "gif",
+  };
+  const MAX_IMAGE_SIDE = 4096;
+  const PNG_SIGNATURE = [137, 80, 78, 71, 13, 10, 26, 10];
   const MAX_BYTES = 5 * 1024 * 1024;
   const SEND_BUTTON = /send|보내기|전송|제출/i;
   const COMPOSER_SEND_ID = /^(?:send-button|composer-submit-button|composer-submit)$/i;
@@ -87,6 +95,9 @@
         h2{font-size:18px;margin:0 0 6px}
         p{margin:6px 0}
         .previews{max-height:48vh;overflow:auto;overflow-wrap:anywhere}
+        .image-preview{margin:8px 0 12px;overflow:auto}
+        .image-preview canvas{max-width:100%;height:auto;background:#fff}
+        .image-preview canvas.actual-size{max-width:none}
         .preview{margin:8px 0 12px;padding:10px;background:#f3f4f6;border:1px solid #e5e7eb;border-radius:6px;white-space:pre-wrap}
         .preview.real{user-select:none}
         .actions{display:flex;justify-content:flex-end;gap:8px;margin-top:16px}
@@ -184,6 +195,8 @@
     u.approve.hidden = !approve;
     u.approve.textContent = approve || "";
     u.cancel.textContent = approve ? "취소" : "닫기";
+    const imagePreviews = [];
+    u.approve.disabled = entries.some(entry => entry.image);
     for (const entry of entries) {
       if (entry.label) {
         const label = document.createElement("p");
@@ -209,6 +222,31 @@
         });
         u.previews.appendChild(download);
       }
+      if (entry.image) {
+        const figure = document.createElement("div");
+        figure.className = "image-preview";
+        const canvas = document.createElement("canvas");
+        canvas.setAttribute("role", "img");
+        canvas.setAttribute("aria-label", entry.label);
+        canvas.hidden = true;
+        const zoom = document.createElement("button");
+        zoom.type = "button";
+        zoom.textContent = "원본 크기";
+        zoom.disabled = true;
+        zoom.setAttribute("aria-pressed", "false");
+        zoom.addEventListener("click", e => {
+          if (!e.isTrusted || zoom.disabled) return;
+          const actual = canvas.className !== "actual-size";
+          canvas.className = actual ? "actual-size" : "";
+          zoom.setAttribute("aria-pressed", String(actual));
+          zoom.textContent = actual ? "창 너비에 맞춤" : "원본 크기";
+        });
+        figure.appendChild(zoom);
+        figure.appendChild(canvas);
+        u.previews.appendChild(figure);
+        imagePreviews.push({ file: entry.file, canvas, zoom });
+        continue;
+      }
       const preview = document.createElement("div");
       preview.className = entry.real ? "preview real" : "preview";
       const clipped = entry.text.length > PREVIEW_LIMIT;
@@ -218,20 +256,47 @@
     }
     return new Promise((resolve) => {
       function accept(e) {
-        if (e.isTrusted) closeReview(true);
+        if (e.isTrusted && !u.approve.disabled) closeReview(true);
       }
       let timer;
-      closeReview = (accepted) => {
+      const finish = closeReview = (accepted) => {
         clearTimeout(timer);
         closeReview = null;
         u.approve.removeEventListener("click", accept);
         u.dialog.close();
+        for (const { canvas } of imagePreviews) canvas.width = canvas.height = 0;
+        u.approve.disabled = false;
         u.previews.replaceChildren();
         u.info.textContent = "";
         resolve(accepted);
       };
       u.approve.addEventListener("click", accept);
       u.dialog.showModal();
+      if (imagePreviews.length) (async () => {
+        try {
+          // Draw the exact approved file inside our closed shadow root without creating a URL.
+          for (const { file, canvas, zoom } of imagePreviews) {
+            const bitmap = await createImageBitmap(file);
+            try {
+              if (closeReview !== finish) return;
+              if (!bitmap.width || !bitmap.height || bitmap.width > MAX_IMAGE_SIDE || bitmap.height > MAX_IMAGE_SIDE) {
+                throw new Error("Invalid preview dimensions");
+              }
+              canvas.width = bitmap.width;
+              canvas.height = bitmap.height;
+              canvas.getContext("2d").drawImage(bitmap, 0, 0);
+              canvas.hidden = false;
+              zoom.disabled = false;
+            } finally {
+              bitmap.close();
+            }
+          }
+          if (closeReview === finish) u.approve.disabled = false;
+        } catch {
+          if (closeReview !== finish) return;
+          u.info.textContent = "이미지 미리보기를 열 수 없습니다. 취소한 뒤 사진을 다시 선택하세요.";
+        }
+      })();
       if (seconds) timer = setTimeout(() => closeReview(false), seconds * 1000);
     });
   }
@@ -632,6 +697,32 @@
       signature.every((byte, offset) => bytes[offset] === byte);
   }
 
+  const IMAGE_REVIEW_INFO = "보낼 이미지 사본입니다. 작은 글씨, 얼굴, QR 코드는 직접 확인하세요. ";
+
+  function imageLabel(name, counts) {
+    return name + " · " + (counts ? "가림 " + counts : "자동 탐지된 항목 없음");
+  }
+
+  function imageRequestName(file) {
+    if (IMAGE_SUFFIX.test(file.name)) return file.name;
+    const suffix = Object.hasOwn(IMAGE_SUFFIX_BY_MIME, file.type) && IMAGE_SUFFIX_BY_MIME[file.type];
+    if (!suffix || /\.[^./\\]+$/.test(file.name)) return null;
+    return "image." + suffix;
+  }
+
+  function validImageCopy(res, index, bytes) {
+    if (res.format !== IMAGE_V3 || res.name !== `이미지-${index}.masked.png` || res.mime !== "image/png" ||
+        res.preview !== "" || res.truncated !== false || res.ocr !== true || typeof res.strict !== "boolean" ||
+        !res.counts || typeof res.counts !== "object" || Array.isArray(res.counts) ||
+        !Object.values(res.counts).every(n => Number.isInteger(n) && n >= 0) ||
+        bytes.length < 33 || !PNG_SIGNATURE.every((byte, pos) => bytes[pos] === byte)) return false;
+    const header = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const width = header.getUint32(16);
+    const height = header.getUint32(20);
+    return header.getUint32(8) === 13 && header.getUint32(12) === 0x49484452 &&
+      width > 0 && height > 0 && width <= MAX_IMAGE_SIDE && height <= MAX_IMAGE_SIDE;
+  }
+
   function recoveryHint(layout) {
     return layout ? "가린 부분은 사본에서 복원 불가 · 원본 보관" :
       "정식 가명만 매핑표로 복원 가능 · 삭제된 인증정보 제외";
@@ -644,12 +735,14 @@
     for (const [offset, file] of files.entries()) {
       if (!stillCurrent(action)) break;
       const index = offset + 1;
+      const imageName = imageRequestName(file);
+      const image = imageName !== null;
       if (/\.pgbackup$/i.test(file.name)) {
         problems.push("매핑표 백업은 첨부할 수 없습니다.");
         continue;
       }
-      if (UNSCANNABLE.test(file.name) || /^image\//.test(file.type)) {
-        problems.push("그림·압축·구형 오피스 파일은 가명 처리할 수 없어 제외했습니다.");
+      if (UNSCANNABLE.test(file.name) || (!image && /^image\//i.test(file.type))) {
+        problems.push("지원하지 않는 이미지·압축·구형 오피스 파일은 제외했습니다.");
         call({ op: "note", code: "file-unscannable" });
         continue;
       }
@@ -659,12 +752,12 @@
         continue;
       }
       const extension = /\.(pdf|xlsx|docx|pptx|hwp|hwpx)$/i.exec(file.name)?.[1].toLowerCase();
-      const format = extension === "pdf" ? "safe-pdf-v3" : extension ? "safe-office-v3" : undefined;
+      const format = image ? IMAGE_V3 : extension === "pdf" ? "safe-pdf-v3" : extension ? "safe-office-v3" : undefined;
       let res;
       try {
         const data = await readBase64(file);
         if (!stillCurrent(action)) break;
-        res = await call({ op: "mask_file", name: file.name, data, ...(format ? { format, index, aliasBatch } : {}) });
+        res = await call({ op: "mask_file", name: imageName || file.name, data, ...(format ? { format, index, aliasBatch } : {}) });
       } catch {
         res = { ok: false, error: "파일을 읽지 못했습니다." };
       }
@@ -689,7 +782,8 @@
         problems.push("가명 사본이 비어 있거나 5MB를 넘어 제외했습니다.");
         continue;
       }
-      if (format && !preservesFormat(res, extension, format, index, bytes)) {
+      if (image ? !validImageCopy(res, index, bytes) || res.strict :
+          format && !preservesFormat(res, extension, format, index, bytes)) {
         problems.push("원본 형식의 가명 사본을 확인할 수 없어 제외했습니다. PC 프로그램과 확장 버전을 확인하세요.");
         continue;
       }
@@ -699,9 +793,10 @@
       const fingerprint = { name: masked.name, size: masked.size, sha256 };
       const counts = summary(res.counts);
       entries.push({
-        label: [masked.name, extension === "pdf" ? `${res.pages}쪽` : "", counts, recoveryHint(extension)].filter(Boolean).join(" · "),
+        label: image ? imageLabel(masked.name, counts) :
+          [masked.name, extension === "pdf" ? `${res.pages}쪽` : "", counts, recoveryHint(extension)].filter(Boolean).join(" · "),
         file: masked,
-        extension,
+        extension, image,
         ocr: res.ocr === true,
         fingerprint,
         text: res.preview,
@@ -721,14 +816,15 @@
       }
       const { entries, omitted } = await maskFiles(files, action);
       if (!requireCurrent(action) || !entries.length) return;
+      const hasImage = entries.some(entry => entry.image);
       const accepted = await review({
-        title: "첨부할 가명 사본 확인",
-        info: (entries.some(entry => entry.ocr) ?
+        title: hasImage ? "첨부할 이미지 사본 확인" : "첨부할 가명 사본 확인",
+        info: (hasImage ? IMAGE_REVIEW_INFO : "") + (entries.some(entry => entry.ocr && !entry.image) ?
           "가명 사본을 저장해 그림에서 가려진 위치를 원본과 대조하세요. " : "") +
           `파일 ${entries.length}개를 첨부합니다.${omitted ? ` 가명 처리되지 않은 ${omitted}개는 제외했습니다.` : ""} 미리보기에 나오지 않는 부분은 로컬에서 확인하십시오.`,
         approve: "가명 사본 첨부",
         entries,
-        seconds: entries.some(entry => entry.extension) ? APPROVAL_MS / 1000 : undefined,
+        seconds: entries.some(entry => entry.extension || entry.image) ? APPROVAL_MS / 1000 : undefined,
       });
       if (!accepted || !requireCurrent(action)) return;
       const dt = new DataTransfer();

@@ -35,6 +35,7 @@ src/pii_guard/documents.py
 src/pii_guard/files.py
 src/pii_guard/hooks.py
 src/pii_guard/hwp_copy.py
+src/pii_guard/image_copy.py
 src/pii_guard/masking.py
 src/pii_guard/native.py
 src/pii_guard/ocr.py
@@ -75,8 +76,10 @@ tests/test_extension_background.py
 tests/test_extension_page.py
 tests/test_hooks.py
 tests/test_hwp_copy.py
+tests/test_image_copy.py
 tests/test_live_roster.py
 tests/test_native.py
+tests/test_native_image.py
 tests/test_notices.py
 tests/test_ocr.py
 tests/test_ocr_cli.py

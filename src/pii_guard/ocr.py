@@ -220,6 +220,15 @@ def recognize_words(
     image: Image, *, timeout: float = TIMEOUT_SECONDS,
 ) -> list[list[tuple[str, tuple[int, int, int, int]]]]:
     """한 장의 이미지를 한국어 오프라인 OCR로 읽고 각 단어의 픽셀 범위를 반환한다."""
+    return _read_layout(image, timeout, symbols=False)
+
+
+def recognize_symbols(image: Image, *, timeout: float = TIMEOUT_SECONDS):
+    """단어와 좌표, 그리고 정확히 대응하는 글자별 좌표가 있으면 함께 반환한다."""
+    return _read_layout(image, timeout, symbols=True)
+
+
+def _read_layout(image: Image, timeout: float, *, symbols: bool):
     width, height = image.size
     if not (0 < width <= _MAX_RASTER_DIMENSION and 0 < height <= _MAX_RASTER_DIMENSION):
         raise OcrError("OCR 이미지의 크기가 허용 범위를 벗어났습니다.")
@@ -240,7 +249,7 @@ def recognize_words(
         if not 0 < len(frame) <= _MAX_RASTER_BYTES:
             raise OcrError("OCR 이미지의 용량이 허용 범위를 벗어났습니다.")
         run = subprocess.run(
-            [*command, "--words"], input=struct.pack("<I", len(frame)) + frame + b"\0" * 4,
+            [*command, "--symbols" if symbols else "--words"], input=struct.pack("<I", len(frame)) + frame + b"\0" * 4,
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             env={key: value for key, value in os.environ.items()
                  if key.upper() not in {"NODE_OPTIONS", "NODE_PATH", "PII_GUARD_OCR_INPUT"}},
@@ -255,12 +264,12 @@ def recognize_words(
     if run.returncode or not 0 < len(run.stdout) <= _MAX_WORD_OUTPUT:
         raise OcrError("OCR 좌표를 확인하지 못했습니다. 파일이나 스캔 상태를 확인하십시오.")
     try:
-        return _word_layout(json.loads(run.stdout.decode("utf-8")), width, height)
+        return _word_layout(json.loads(run.stdout.decode("utf-8")), width, height, symbols=symbols)
     except (UnicodeError, ValueError, RecursionError):
         raise OcrError("OCR 좌표를 확인하지 못했습니다. 파일이나 스캔 상태를 확인하십시오.") from None
 
 
-def _word_layout(data, width: int, height: int):
+def _word_layout(data, width: int, height: int, *, symbols=False):
     if not isinstance(data, list) or len(data) > _MAX_WORDS:
         raise ValueError
     result = []
@@ -273,9 +282,9 @@ def _word_layout(data, width: int, height: int):
             raise ValueError
         words = []
         for item in line:
-            if not isinstance(item, list) or len(item) != 2:
+            if not isinstance(item, list) or len(item) != (3 if symbols else 2):
                 raise ValueError
-            word, box = item
+            word, box = item[:2]
             if (not isinstance(word, str) or not 0 < len(word) <= _MAX_WORD_LENGTH or not word.strip()
                     or not word.isprintable() or "\ufffd" in word):
                 raise ValueError
@@ -284,7 +293,20 @@ def _word_layout(data, width: int, height: int):
             x0, y0, x1, y1 = box
             if not (0 <= x0 < x1 <= width and 0 <= y0 < y1 <= height):
                 raise ValueError
-            words.append((word, (x0, y0, x1, y1)))
+            if not symbols:
+                words.append((word, tuple(box)))
+                continue
+            chars = item[2]
+            if chars is not None:
+                if not isinstance(chars, list) or len(chars) != len(word):
+                    raise ValueError
+                for rect in chars:
+                    if (not isinstance(rect, list) or len(rect) != 4
+                            or any(type(c) is not int for c in rect)
+                            or not x0 <= rect[0] < rect[2] <= x1 or not y0 <= rect[1] < rect[3] <= y1):
+                        raise ValueError
+                chars = [tuple(rect) for rect in chars]
+            words.append((word, tuple(box), chars))
         result.append(words)
     return result
 

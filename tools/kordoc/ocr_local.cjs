@@ -39,11 +39,29 @@ async function* pngFrames(input) {
   if (!completed) throw new Error("Incomplete raster data");
 }
 
-async function recognizeWords(worker) {
+// 좌표가 실제 단어와 정확히 대응할 때만 글자 단위로 나눈다.
+function characterBoxes(word, value) {
+  if (!Array.isArray(word.symbols) || word.symbols.map(s => s.text).join("") !== value) return null;
+  const boxes = [];
+  for (const symbol of word.symbols) {
+    const { x0, y0, x1, y1 } = symbol.bbox;
+    if (x0 < word.bbox.x0 || y0 < word.bbox.y0 || x1 > word.bbox.x1 || y1 > word.bbox.y1 ||
+        x0 >= x1 || y0 >= y1) return null;
+    for (const _ of symbol.text) boxes.push([x0, y0, x1, y1]);
+  }
+  return boxes;
+}
+
+async function recognizeWords(worker, symbols) {
   let page;
   for await (const frame of pngFrames(process.stdin)) {
     if (page) throw new Error("Expected one raster");
-    const { data } = await worker.recognize(frame, {}, { blocks: true });
+    let { data } = await worker.recognize(frame, {}, { blocks: true });
+    if (symbols && Array.isArray(data.blocks) && !data.blocks.length && !data.text.trim()) {
+      // 제목이나 짧은 문구만 있는 캡처는 문서 분할에 실패할 수 있다.
+      await worker.setParameters({ tessedit_pageseg_mode: require("tesseract.js").PSM.SPARSE_TEXT });
+      ({ data } = await worker.recognize(frame, {}, { blocks: true }));
+    }
     if (!Array.isArray(data.blocks)) throw new Error("Missing OCR layout");
     page = [];
     let count = 0;
@@ -56,7 +74,9 @@ async function recognizeWords(worker) {
             if (!value) continue;
             if (++count > wordLimit || value.length > wordLength) throw new Error("OCR layout too large");
             const { x0, y0, x1, y1 } = word.bbox;
-            words.push([value, [x0, y0, x1, y1]]);
+            const item = [value, [x0, y0, x1, y1]];
+            if (symbols) item.push(characterBoxes(word, value));
+            words.push(item);
           }
           if (words.length) page.push(words);
         }
@@ -71,7 +91,8 @@ async function recognizeWords(worker) {
 }
 
 async function main() {
-  const positional = process.argv[2] === "--words" && process.argv.length === 3;
+  const symbols = process.argv[2] === "--symbols";
+  const positional = (symbols || process.argv[2] === "--words") && process.argv.length === 3;
   if (!positional && process.argv.length !== 2) throw new Error("Invalid OCR mode");
   let worker;
   try {
@@ -86,7 +107,7 @@ async function main() {
   }
   try {
     if (positional) {
-      await recognizeWords(worker);
+      await recognizeWords(worker, symbols);
       return;
     }
     const pages = [];

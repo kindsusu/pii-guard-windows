@@ -54,6 +54,11 @@ class Element extends EventTarget {
     if (this.parent) this.parent.children = this.parent.children.filter(child => child !== this);
   }
   focus() {}
+  getContext(kind) {
+    assert.equal(kind, "2d");
+    return { drawImage: image => { this.drawn = image; } };
+  }
+  setAttribute(name, value) { this[name] = value; }
   getAttribute() { return null; }
   closest() { return null; }
   contains(element) { return element === this; }
@@ -134,7 +139,9 @@ function openPage(withInspector = true) {
   }
 
   const sent = [], chosen = [], requested = [], copied = [];
+  const imageDecodes = [];
   const handlers = {
+    decode_image: async () => ({ width: 1, height: 1, close() { this.closed = true; } }),
     ping: () => ({ ok: true, roster: "ok", count: 2, version: "1.2.0" }),
     note: () => ({ ok: true }),
     mask_text: (p) => ({
@@ -156,6 +163,7 @@ function openPage(withInspector = true) {
   input.addEventListener("input", () => chosen.push([...input.files]));
   input.addEventListener("change", () => chosen.push([...input.files]));
   editor.addEventListener("paste", (event) => chosen.push([...event.clipboardData.files]));
+  editor.addEventListener("drop", (event) => chosen.push([...event.dataTransfer.files]));
 
   Object.assign(document, {
     readyState: "complete",
@@ -175,6 +183,10 @@ function openPage(withInspector = true) {
     Date: { now: () => clock },
     document, window, crypto: globalThis.crypto, Event: BrowserEvent, MouseEvent: BrowserEvent, KeyboardEvent: BrowserEvent,
     ClipboardEvent: BrowserEvent, DragEvent: BrowserEvent, CustomEvent: BrowserEvent,
+    createImageBitmap(file) {
+      imageDecodes.push(file);
+      return handlers.decode_image(file);
+    },
     HTMLInputElement: Input, HTMLTextAreaElement: TextArea, File, FileReader: Reader, DataTransfer, atob,
     URL,
     navigator: { clipboard: { writeText: async (value) => copied.push(value) } },
@@ -209,7 +221,7 @@ function openPage(withInspector = true) {
     location.href = href;
     navigation.dispatchEvent(new BrowserEvent("currententrychange"));
   }
-  return { expireReview: () => { clock += 31 * 60 * 1000; }, editor, input, send, document, window, find, press, fire, fireTimer, sent, chosen, requested, copied, navigate,
+  return { expireReview: () => { clock += 31 * 60 * 1000; }, editor, input, send, document, window, find, press, fire, fireTimer, sent, chosen, requested, copied, imageDecodes, navigate,
     handlers, setSession(active, dialog = false) { member = active; loginDialog = dialog; },
     select: (text) => { selected = text; }, advance: (ms) => { now += ms; } };
 }
@@ -714,7 +726,116 @@ async function compareRelations() {
   assert(!app.find(".reply").textContent.includes("행 대조"));
 }
 
+// A one-pixel PNG. The test substitutes a delayed decoder while exercising the real file flow.
+const IMAGE_PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aHioAAAAASUVORK5CYII=";
+
+async function imagePreviewAndAttachment() {
+  for (const path of ["choose", "paste", "drop", "mixed", "cancel", "decode-fail", "invalid-reply", "logout", "navigate"]) {
+    const app = openPage();
+    let resolveDecode, rejectDecode;
+    app.handlers.decode_image = () => new Promise((resolve, reject) => {
+      resolveDecode = resolve;
+      rejectDecode = reject;
+    });
+    const bitmap = { width: 1, height: 1, close() { this.closed = true; } };
+    const otherFile = app.handlers.mask_file;
+    app.handlers.mask_file = request => {
+      if (request.name === "table.txt") return otherFile(request);
+      assert.equal(request.format, "safe-image-v3");
+      assert.equal(request.index, 1);
+      assert.match(request.aliasBatch, /^[a-f0-9]{32}$/);
+      assert.equal(request.name, path === "paste" ? "image.png" : "file.webp");
+      return {
+        ok: true, format: "safe-image-v3", name: "이미지-1.masked.png", mime: "image/png",
+        data: IMAGE_PNG, preview: path === "invalid-reply" ? ORIGINAL : "",
+        strict: false, ocr: true, truncated: false, counts: path === "drop" ? { "전화": 1 } : {},
+      };
+    };
+    const raw = new File(["original bytes"], path === "paste" ? "" : "file.webp",
+      { type: path === "paste" ? "image/png" : "image/webp" });
+    if (path === "paste" || path === "drop") {
+      const dt = new DataTransfer();
+      dt.items.add(raw);
+      const event = app.fire(app.editor, path, path === "paste" ? {clipboardData: dt} : {dataTransfer: dt});
+      assert.equal(event.stopped, true);
+    } else {
+      app.input.files = path === "mixed" ? [raw, new File(["sample"], "table.txt")] : [raw];
+      assert.equal(app.fire(app.input, "input").stopped, true);
+      assert.equal(app.fire(app.input, "change").stopped, true);
+    }
+
+    await waitForFileDecision(app);
+    if (path === "invalid-reply") {
+      assert.equal(app.find("dialog").open, false);
+      assert.deepEqual(app.chosen, []);
+      assert.equal(app.imageDecodes.length, 0);
+      continue;
+    }
+    const figure = app.find(".previews").children.find(c => c.className === "image-preview");
+    assert.ok(figure, path + " " + app.find(".notes").textContent);
+    const [zoom, canvas] = figure.children;
+    assert.equal(canvas.hidden, true);
+    assert.equal(app.find(".approve").disabled, true);
+    app.press(".approve");
+    assert.deepEqual(app.chosen, []);
+    assert.equal(app.imageDecodes.length, 1);
+    assert.equal(app.imageDecodes[0].type, "image/png");
+    assert.equal(Buffer.from(await app.imageDecodes[0].arrayBuffer()).toString("base64"), IMAGE_PNG);
+
+    if (path === "decode-fail") {
+      rejectDecode(new Error("Cannot decode"));
+      await tick();
+      assert.equal(app.find(".approve").disabled, true);
+      assert.match(app.find("#review-info").textContent, /미리보기를 열 수 없습니다/);
+      app.press(".cancel");
+      assert.equal(canvas.width, 0);
+      assert.equal(app.find("dialog").open, false);
+      assert.deepEqual(app.chosen, []);
+      continue;
+    }
+    if (path === "logout" || path === "navigate" || path === "cancel") {
+      if (path === "cancel") app.press(".cancel");
+      else if (path === "navigate") app.navigate("https://chatgpt.com/c/another");
+      else { app.setSession(false); app.window.dispatchEvent(new BrowserEvent("focus")); }
+      await tick();
+      resolveDecode(bitmap);
+      await tick();
+      assert.equal(app.find("dialog").open, false);
+      assert.equal(canvas.width, 0);
+      assert.equal(bitmap.closed, true);
+      assert.deepEqual(app.chosen, []);
+      continue;
+    }
+
+    resolveDecode(bitmap);
+    await tick();
+    assert.equal(bitmap.closed, true);
+    assert.equal(canvas.drawn, bitmap);
+    assert.equal(canvas.hidden, false);
+    assert.equal(app.find(".approve").disabled, false);
+    assert.match(app.find(".previews").textContent, path === "drop" ? /가림 전화 1건/ : /자동 탐지된 항목 없음/);
+    assert(!app.find(".previews").textContent.includes(ORIGINAL));
+    zoom.dispatchEvent(new BrowserEvent("click", { isTrusted: true }));
+    assert.equal(canvas.className, "actual-size");
+    assert.equal(zoom.textContent, "창 너비에 맞춤");
+    zoom.dispatchEvent(new BrowserEvent("click", { isTrusted: true }));
+    assert.equal(canvas.className, "");
+    assert.equal(zoom.textContent, "원본 크기");
+    app.press(".approve");
+    await tick();
+    assert.equal(canvas.width, 0);
+    assert.equal(canvas.height, 0);
+    assert.equal(app.chosen[0][0], app.imageDecodes[0]);
+    assert.notEqual(app.chosen[0][0], raw);
+    assert.equal(app.chosen[0].length, path === "mixed" ? 2 : 1);
+    if (path === "mixed") assert.equal(await app.chosen[0][1].text(), MASKED);
+    assert(app.requested.some(r => r.op === "check" &&
+      r.files?.[0]?.name === "이미지-1.masked.png" && /^[a-f0-9]{64}$/.test(r.files[0].sha256)));
+  }
+}
+
 const cases = [
+  imagePreviewAndAttachment,
   compareRelations,
   editableAttachmentReviewAndLogout, wrongDocumentResponseDoesNotAttach,
   requestWarnings, replyRisks, failedChecks, strictReview, diagnose, reviewSend, editedDraft, editedInReview, reviewPastedText, reviewFile, oldHostFile, explicitRestore, healthChanges,

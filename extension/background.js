@@ -127,12 +127,25 @@ function validSuccess(op, response) {
   }
 }
 
+function validImageCopy(job, response) {
+  const index = job.imageIndex;
+  return job.image && Number.isInteger(index) && index >= 1 && index <= 16 &&
+    response.format === "safe-image-v3" && response.mime === "image/png" &&
+    response.name === `이미지-${index}.masked.png` && response.preview === "" &&
+    response.ocr === true && response.truncated === false &&
+    typeof response.strict === "boolean" && validCounts(response.counts) &&
+    typeof response.data === "string" && /^iVBORw0KGg[opqr]/.test(response.data);
+}
+
 function decode(job) {
   try {
     const response = JSON.parse(atob(job.pieces.join("")));
     if (!isObject(response) || typeof response.ok !== "boolean") return responseError;
     if (response.protocol !== PROTOCOL) return versionError;
-    if (response.ok && !validSuccess(job.op, response)) return responseError;
+    if (response.ok) {
+      const image = job.op === "mask_file" && (job.image || response.format === "safe-image-v3");
+      if (!(image ? validImageCopy(job, response) : validSuccess(job.op, response))) return responseError;
+    }
     if (!response.ok) {
       // 실패 응답의 데이터 필드를 중계하지 않는다.
       return typeof response.error === "string" && response.error.length <= 500
@@ -197,7 +210,8 @@ function call(request) {
       // 네이티브가 멈췄고 대기 중인 요청이 없으면 다음 요청은 새 연결을 시작한다.
       disconnectIdle();
     }, timeout);
-    pending.set(id, { resolve, op: request.op, pieces: [], size: 0, limit: size, timer });
+    pending.set(id, { resolve, op: request.op, pieces: [], size: 0, limit: size, timer,
+      image: request.format === "safe-image-v3", imageIndex: request.index });
     try {
       const opened = port || connect();
       opened.postMessage({ ...request, id });
