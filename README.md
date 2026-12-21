@@ -189,7 +189,7 @@ TXT와 LOG는 로컬에서 5MiB 이상이면 파일 전체를 한 번에 읽지 
 
 ## 설치 프로그램 빌드와 배포
 
-소스 배포 묶음을 만든 뒤 Inno Setup 6에서 `ISCC /DAppVersion=2.1.0 tools\windows.iss`로 설치 파일을 만듭니다. 설치 전에 초안을 보관하고 실행 중인 트레이 앱을 종료하세요. 설치 후 시작 메뉴의 **PII Guard**를 엽니다. 이 설치 파일로 설치했다면 Windows의 **설치된 앱**에서 제거합니다.
+소스 배포 묶음을 만든 뒤 Inno Setup 6에서 `ISCC /DAppVersion=2.2.0 tools\windows.iss`로 설치 파일을 만듭니다. 설치 전에 초안을 보관하고 실행 중인 트레이 앱을 종료하세요. 설치 후 시작 메뉴의 **PII Guard**를 엽니다. 이 설치 파일로 설치했다면 Windows의 **설치된 앱**에서 제거합니다.
 
 저장소 관리자가 GitHub Actions의 **Windows verification**을 main에서 수동 실행하고 **Publish**를 선택하면 Windows 테스트, EXE 검증, 설치·재설치·복원·제거와 실제 Chrome·Edge 스토어 확장 연결 검증을 모두 통과한 설치 파일만 GitHub Releases에 게시합니다. 일반 푸시에서는 배포하지 않습니다. 코드 서명을 적용하지 않은 배포본은 Windows에 알 수 없는 게시자로 표시될 수 있습니다.
 
