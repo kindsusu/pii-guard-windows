@@ -126,7 +126,7 @@ pii-guard.exe log --monthly-report "월별집계.csv" --month 2026-12
 2. [Chrome 웹 스토어](https://chromewebstore.google.com/detail/pii-guard/cbgnbnkcajfegcacinppmajoebdfploc) 또는 [Microsoft Edge 추가 기능](https://microsoftedge.microsoft.com/addons/detail/pii-guard/feckhiejbgkfnoeikdjeijeoeeganfbh)에서 확장을 추가하세요. 이미 설치했다면 다시 설치할 필요가 없습니다. 같은 브라우저에서 개발자 모드 확장과 동시에 사용하지 마세요.
 3. 처음 설치할 때는 초안을 따로 저장하고 해당 대화 탭을 다시 여세요. 실제 개인정보를 넣기 전에 예시 번호로 가명 처리를 확인합니다. PC 프로그램을 제거할 때는 스토어판도 브라우저에서 제거하세요.
 
-**버전 확인** — 스토어 업데이트가 적용되기 전에는 확장 관리 화면에 이전 버전이 표시될 수 있습니다. 먼저 PC를 업데이트하고 브라우저에서도 2.0.0 이상을 확인하세요. 바로 사용하려면 스토어판을 끄고 아래 안내에 따라 동봉판을 불러오세요.
+**버전 확인** — 스토어 업데이트가 적용되기 전에는 확장 관리 화면에 이전 버전이 표시될 수 있습니다. 먼저 PC를 업데이트하고 브라우저에서도 2.2.0 이상을 확인하세요(문서 첨부만 쓰면 2.0.0 이상, 이미지 첨부는 2.2.0 이상). 바로 사용하려면 스토어판을 끄고 아래 안내에 따라 동봉판을 불러오세요.
 
 ### 로그인과 문서 첨부
 
